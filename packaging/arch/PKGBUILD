@@ -1,0 +1,18 @@
+# Maintainer: FerriShelves Contributors
+pkgname=ferrishelves
+pkgver=1.0.0
+pkgrel=1
+pkgdesc="Modern native Rust e-book library manager and reader compatible with Calibre"
+arch=('x86_64')
+url="https://github.com/OWNER/ferrishelves"
+license=('MIT')
+depends=('gcc-libs' 'glibc' 'libxkbcommon' 'wayland' 'gtk3')
+optdepends=('poppler: native multi-page PDF rendering support')
+source=('ferrishelves' 'ferrishelves.desktop' 'ferrishelves.svg')
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+package() {
+  install -Dm755 "${srcdir}/ferrishelves" "${pkgdir}/usr/bin/ferrishelves"
+  install -Dm644 "${srcdir}/ferrishelves.desktop" "${pkgdir}/usr/share/applications/ferrishelves.desktop"
+  install -Dm644 "${srcdir}/ferrishelves.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/ferrishelves.svg"
+}

@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "values": [
+    {
+      "name": "target_version",
+      "group": "meta",
+      "value": "9.14.0",
+      "source": "calibre/constants.py::numeric_version"
+    },
+    {
+      "name": "supported_extensions_count",
+      "group": "formats",
+      "value": 62,
+      "source": "calibre/ebooks/__init__.py::BOOK_EXTENSIONS"
+    },
+    {
+      "name": "rating_min",
+      "group": "metadata",
+      "value": 0,
+      "source": "metadata_sqlite.sql::ratings"
+    },
+    {
+      "name": "rating_max",
+      "group": "metadata",
+      "value": 10,
+      "source": "metadata_sqlite.sql::ratings"
+    },
+    {
+      "name": "default_series_index",
+      "group": "metadata",
+      "value": 1.0,
+      "source": "metadata_sqlite.sql::books.series_index"
+    },
+    {
+      "name": "author_sort_copy_method",
+      "group": "sorting",
+      "value": "comma",
+      "source": "default_tweaks.py::author_sort_copy_method"
+    },
+    {
+      "name": "title_series_sorting",
+      "group": "sorting",
+      "value": "library_order",
+      "source": "default_tweaks.py::title_series_sorting"
+    },
+    {
+      "name": "estimated_bytes_per_page",
+      "group": "bookshelf",
+      "value": 1500,
+      "unit": "bytes",
+      "source": "calibre/gui2/library/bookshelf_view.py::normalised_size"
+    },
+    {
+      "name": "bookshelf_max_width_pages",
+      "group": "bookshelf",
+      "value": 1500,
+      "unit": "pages",
+      "source": "calibre/gui2/library/bookshelf_view.py::width_from_pages"
+    },
+    {
+      "name": "bookshelf_log_factor",
+      "group": "bookshelf",
+      "value": 2.0,
+      "source": "calibre/gui2/library/bookshelf_view.py::width_from_pages"
+    },
+    {
+      "name": "bookshelf_min_font_multiplier",
+      "group": "bookshelf",
+      "value": 0.75,
+      "source": "calibre/gui2/__init__.py::bookshelf_min_font_multiplier"
+    },
+    {
+      "name": "bookshelf_max_font_multiplier",
+      "group": "bookshelf",
+      "value": 1.3,
+      "source": "calibre/gui2/__init__.py::bookshelf_max_font_multiplier"
+    },
+    {
+      "name": "conversion_margin_pt",
+      "group": "conversion",
+      "value": 5.0,
+      "unit": "pt",
+      "source": "calibre/ebooks/conversion/plumber.py::margin_top"
+    },
+    {
+      "name": "conversion_minimum_line_height_pct",
+      "group": "conversion",
+      "value": 120.0,
+      "unit": "%",
+      "source": "calibre/ebooks/conversion/plumber.py::minimum_line_height"
+    },
+    {
+      "name": "conversion_indent_size",
+      "group": "conversion",
+      "value": 1.5,
+      "unit": "em",
+      "source": "calibre/ebooks/conversion/plumber.py::indent_size"
+    },
+    {
+      "name": "conversion_max_toc_links",
+      "group": "conversion",
+      "value": 50,
+      "source": "calibre/ebooks/conversion/plumber.py::max_toc_links"
+    },
+    {
+      "name": "default_cover_width",
+      "group": "covers",
+      "value": 1200,
+      "unit": "px",
+      "source": "calibre/ebooks/covers.py::cover_width"
+    },
+    {
+      "name": "default_cover_height",
+      "group": "covers",
+      "value": 1600,
+      "unit": "px",
+      "source": "calibre/ebooks/covers.py::cover_height"
+    },
+    {
+      "name": "cover_aspect_ratio",
+      "group": "covers",
+      "value": 0.75,
+      "source": "calibre/ebooks/covers.py::1200/1600"
+    },
+    {
+      "name": "tag_browser_collapse_at",
+      "group": "ui",
+      "value": 100,
+      "source": "calibre/gui2/__init__.py::tags_browser_collapse_at"
+    },
+    {
+      "name": "tag_browser_show_counts",
+      "group": "ui",
+      "value": true,
+      "source": "calibre/gui2/__init__.py::tag_browser_show_counts"
+    },
+    {
+      "name": "row_numbers_in_book_list",
+      "group": "ui",
+      "value": true,
+      "source": "calibre/gui2/__init__.py::row_numbers_in_book_list"
+    },
+    {
+      "name": "artcraft_corner_radius",
+      "group": "style",
+      "value": 3,
+      "unit": "px",
+      "estimated": true
+    },
+    {
+      "name": "artcraft_hairline_width",
+      "group": "style",
+      "value": 1,
+      "unit": "px",
+      "estimated": true
+    }
+  ]
+}

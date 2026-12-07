@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=FerriShelves
+GenericName=E-Book Library Studio
+Comment=Modern native Rust e-book library manager and reader compatible with Calibre
+Exec=ferrishelves %F
+Icon=ferrishelves
+Terminal=false
+Categories=Office;Viewer;Literature;
+StartupWMClass=ferrishelves
+Keywords=ebook;epub;pdf;calibre;library;reader;

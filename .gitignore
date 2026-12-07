@@ -1,0 +1,24 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Local distribution outputs & automated screenshots
+/dist/
+/shots/
+
+# Packaging outputs
+*.AppImage
+*.deb
+*.rpm
+*.pkg.tar.zst
+*.dmg
+*.tar.gz
+*.zip
+/AppDir/
+/pkg/
+/src-pkg/
+
+# Local SQLite safety backups & OS metadata
+*.bak-*
+.DS_Store
+Thumbs.db

@@ -1,0 +1,343 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  meta:
+    name: Resolve Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - id: ver
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  linux-packages:
+    name: Linux (Binary, AppImage, DEB, RPM)
+    needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux build and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libgtk-3-dev \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libasound2-dev \
+            poppler-utils \
+            dpkg-dev \
+            rpm \
+            curl \
+            file
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized Linux binary
+        run: cargo build --release --locked
+
+      - name: Run release tests
+        run: cargo test --release --locked
+
+      - name: Package standalone Linux binary (.tar.gz)
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          mkdir -p release-artifacts
+          cp target/release/ferrishelves release-artifacts/ferrishelves-linux-x86_64
+          tar -czf "release-artifacts/ferrishelves-${TAG}-linux-x86_64.tar.gz" \
+            -C target/release ferrishelves
+
+      - name: Package AppImage
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+          cp target/release/ferrishelves AppDir/usr/bin/ferrishelves
+          cp packaging/ferrishelves.desktop AppDir/ferrishelves.desktop
+          cp packaging/ferrishelves.desktop AppDir/usr/share/applications/ferrishelves.desktop
+          cp packaging/ferrishelves.svg AppDir/ferrishelves.svg
+          cp packaging/ferrishelves.svg AppDir/usr/share/icons/hicolor/scalable/apps/ferrishelves.svg
+          cat > AppDir/AppRun <<'EOF'
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "${0}")")"
+          exec "${HERE}/usr/bin/ferrishelves" "$@"
+          EOF
+          chmod +x AppDir/AppRun
+          curl -fSL -o appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool.AppImage
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool.AppImage \
+            AppDir "release-artifacts/ferrishelves-${TAG}-x86_64.AppImage"
+
+      - name: Package Debian / Ubuntu (.deb)
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          DEB_DIR="deb-pkg/ferrishelves_${VERSION}_amd64"
+          mkdir -p "${DEB_DIR}/DEBIAN" \
+                   "${DEB_DIR}/usr/bin" \
+                   "${DEB_DIR}/usr/share/applications" \
+                   "${DEB_DIR}/usr/share/icons/hicolor/scalable/apps"
+          install -m 755 target/release/ferrishelves "${DEB_DIR}/usr/bin/ferrishelves"
+          install -m 644 packaging/ferrishelves.desktop "${DEB_DIR}/usr/share/applications/ferrishelves.desktop"
+          install -m 644 packaging/ferrishelves.svg "${DEB_DIR}/usr/share/icons/hicolor/scalable/apps/ferrishelves.svg"
+          cat > "${DEB_DIR}/DEBIAN/control" <<EOF
+          Package: ferrishelves
+          Version: ${VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6, libgcc-s1, libxkbcommon0, libwayland-client0, libgtk-3-0
+          Recommends: poppler-utils
+          Maintainer: FerriShelves Contributors
+          Description: Modern native Rust e-book library manager and reader
+           FerriShelves is a fast, GPU-accelerated native Rust e-book library
+           manager and multi-format reader fully compatible with Calibre metadata.db.
+          EOF
+          dpkg-deb --build --root-owner-group "${DEB_DIR}" \
+            "release-artifacts/ferrishelves_${VERSION}_amd64.deb"
+
+      - name: Package RPM (.rpm)
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          RPM_ROOT="${PWD}/rpmbuild"
+          mkdir -p "${RPM_ROOT}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
+          cp target/release/ferrishelves "${RPM_ROOT}/SOURCES/ferrishelves"
+          cp packaging/ferrishelves.desktop "${RPM_ROOT}/SOURCES/ferrishelves.desktop"
+          cp packaging/ferrishelves.svg "${RPM_ROOT}/SOURCES/ferrishelves.svg"
+          cat > "${RPM_ROOT}/SPECS/ferrishelves.spec" <<EOF
+          %define debug_package %{nil}
+          Name:           ferrishelves
+          Version:        ${VERSION}
+          Release:        1%{?dist}
+          Summary:        Modern native Rust e-book library manager and reader
+          License:        MIT
+          BuildArch:      x86_64
+          Requires:       libxkbcommon, gtk3
+
+          %description
+          FerriShelves is a fast, native Rust e-book library manager and reader
+          fully compatible with Calibre metadata.db libraries.
+
+          %install
+          install -Dm755 %{_sourcedir}/ferrishelves %{buildroot}/usr/bin/ferrishelves
+          install -Dm644 %{_sourcedir}/ferrishelves.desktop %{buildroot}/usr/share/applications/ferrishelves.desktop
+          install -Dm644 %{_sourcedir}/ferrishelves.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/ferrishelves.svg
+
+          %files
+          /usr/bin/ferrishelves
+          /usr/share/applications/ferrishelves.desktop
+          /usr/share/icons/hicolor/scalable/apps/ferrishelves.svg
+          EOF
+          rpmbuild --define "_topdir ${RPM_ROOT}" -bb "${RPM_ROOT}/SPECS/ferrishelves.spec"
+          cp "${RPM_ROOT}"/RPMS/x86_64/*.rpm release-artifacts/
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-artifacts
+          path: release-artifacts/*
+
+  linux-arch:
+    name: Linux Arch (.pkg.tar.zst)
+    needs: [meta, linux-packages]
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download Linux binary
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-artifacts
+          path: downloaded
+
+      - name: Build Arch Linux package (.pkg.tar.zst)
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          pacman -Syu --noconfirm base-devel zstd
+          useradd -m builder
+          mkdir -p /home/builder/pkg
+          cp packaging/arch/PKGBUILD /home/builder/pkg/PKGBUILD
+          sed -i "s/^pkgver=.*/pkgver=${VERSION}/" /home/builder/pkg/PKGBUILD
+          cp downloaded/ferrishelves-linux-x86_64 /home/builder/pkg/ferrishelves
+          chmod +x /home/builder/pkg/ferrishelves
+          cp packaging/ferrishelves.desktop /home/builder/pkg/ferrishelves.desktop
+          cp packaging/ferrishelves.svg /home/builder/pkg/ferrishelves.svg
+          chown -R builder:builder /home/builder/pkg
+          su - builder -c "cd /home/builder/pkg && makepkg -f --nodeps"
+          mkdir -p arch-artifacts
+          cp /home/builder/pkg/*.pkg.tar.zst arch-artifacts/
+
+      - name: Upload Arch Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-artifacts
+          path: arch-artifacts/*
+
+  windows:
+    name: Windows (x86_64)
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized Windows binary
+        run: cargo build --release --locked
+
+      - name: Package Windows release (.zip)
+        shell: pwsh
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Compress-Archive -Path target/release/ferrishelves.exe `
+            -DestinationPath "release-artifacts/ferrishelves-${env:TAG}-windows-x86_64.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: release-artifacts/*
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    needs: meta
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build optimized macOS binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package macOS .app bundle (.tar.gz and .dmg)
+        env:
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION: ${{ needs.meta.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p release-artifacts "FerriShelves.app/Contents/MacOS" "FerriShelves.app/Contents/Resources"
+          cp "target/${TARGET}/release/ferrishelves" "FerriShelves.app/Contents/MacOS/ferrishelves"
+          chmod +x "FerriShelves.app/Contents/MacOS/ferrishelves"
+          cat > "FerriShelves.app/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>FerriShelves</string>
+            <key>CFBundleDisplayName</key>
+            <string>FerriShelves</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.ferrishelves.app</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>ferrishelves</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+          tar -czf "release-artifacts/ferrishelves-${TAG}-macos-${ARCH}.tar.gz" FerriShelves.app
+          hdiutil create -volname "FerriShelves ${TAG}" \
+            -srcfolder FerriShelves.app \
+            -ov -format UDZO \
+            "release-artifacts/ferrishelves-${TAG}-macos-${ARCH}.dmg"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}-artifacts
+          path: release-artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [meta, linux-packages, linux-arch, windows, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd all-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: FerriShelves ${{ needs.meta.outputs.tag }}
+          generate_release_notes: true
+          files: all-artifacts/*

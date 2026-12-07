@@ -1,0 +1,538 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+      try {
+        document.querySelector('meta[name="color-scheme"]').content =
+          localStorage.getItem('color-scheme') ?? 'light dark';
+      } catch {}
+    </script>
+    <title>FerriShelves — Gestor y lector nativo de bibliotecas de e-books en Rust</title>
+    <meta
+      name="description"
+      content="FerriShelves es un gestor de bibliotecas de libros electrónicos y lector nativo escrito en Rust, 100% compatible con Calibre, ultrarrápido y sin bloqueos incluso en carpetas en la nube."
+    />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <a class="skip-link" href="#contenido">Saltar al contenido principal</a>
+
+    <header class="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="#inicio" aria-label="FerriShelves inicio">
+          <svg
+            class="brand-mark"
+            width="28"
+            height="28"
+            viewBox="0 0 28 28"
+            fill="none"
+            aria-hidden="true"
+          >
+            <rect width="28" height="28" rx="6" fill="#2F7CF6" />
+            <rect
+              x="6"
+              y="5.5"
+              width="16"
+              height="17"
+              rx="2"
+              stroke="#FFFFFF"
+              stroke-width="1.8"
+            />
+            <line x1="10.2" y1="6" x2="10.2" y2="22" stroke="#FFFFFF" stroke-width="1.8" />
+            <line x1="13" y1="10.5" x2="19" y2="10.5" stroke="#FFFFFF" stroke-width="1.5" />
+            <line x1="13" y1="14" x2="18" y2="14" stroke="#FFFFFF" stroke-width="1.5" />
+            <rect x="13" y="16.8" width="4.2" height="3.2" rx="0.6" fill="#EBAD3E" />
+          </svg>
+          <span class="brand-name">FerriShelves</span>
+          <span class="brand-version">v1.0</span>
+        </a>
+
+        <nav class="site-nav" aria-label="Navegación principal">
+          <a href="#caracteristicas">Características</a>
+          <a href="#pantallas">Pantallazos</a>
+          <a href="#formatos">Formatos</a>
+          <a href="#rendimiento">Rendimiento</a>
+        </nav>
+
+        <div class="header-actions">
+          <button
+            type="button"
+            class="theme-toggle"
+            id="theme-toggle"
+            title="Cambiar entre modo oscuro y claro"
+          >
+            <span class="theme-option theme-option--to-light">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <circle cx="12" cy="12" r="4.5" stroke="currentColor" stroke-width="2" />
+                <path
+                  d="M12 2.5v2.5M12 19v2.5M4.9 4.9l1.8 1.8M17.3 17.3l1.8 1.8M2.5 12H5M19 12h2.5M4.9 19.1l1.8-1.8M17.3 6.7l1.8-1.8"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                />
+              </svg>
+              <span class="sr-only">Cambiar a tema claro</span>
+              <span aria-hidden="true">Claro</span>
+            </span>
+            <span class="theme-option theme-option--to-dark">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                <path
+                  d="M20.2 14.5A8.5 8.5 0 0 1 9.5 3.8a8.5 8.5 0 1 0 10.7 10.7Z"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linejoin="round"
+                />
+              </svg>
+              <span class="sr-only">Cambiar a tema oscuro</span>
+              <span aria-hidden="true">Oscuro</span>
+            </span>
+          </button>
+
+          <a class="btn btn-primary btn-sm" href="#descargar">Descargar</a>
+        </div>
+      </div>
+    </header>
+
+    <main id="contenido">
+      <!-- HERO -->
+      <section class="hero" id="inicio">
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <div class="eyebrow">
+              <span class="eyebrow-dot" aria-hidden="true"></span>
+              100% Rust nativo · Compatible con Calibre
+            </div>
+            <h1>
+              Tu biblioteca de e-books, <span class="text-accent">a velocidad nativa</span>.
+            </h1>
+            <p class="hero-lead">
+              <strong>FerriShelves</strong> organiza, convierte y lee toda tu colección de libros
+              electrónicos en una aplicación de escritorio ultraligera con interfaz acelerada por
+              GPU. Abre bibliotecas de Calibre con miles de libros al instante —incluso alojadas en
+              OneDrive o NAS— sin congelaciones ni dependencias pesadas.
+            </p>
+            <div class="hero-cta">
+              <a class="btn btn-primary" href="#descargar">Descargar versión v1.0</a>
+              <a class="btn btn-secondary" href="#pantallas">Ver pantallazos</a>
+            </div>
+            <ul class="hero-highlights" aria-label="Ventajas rápidas">
+              <li>Binario único de ~18 MB</li>
+              <li>Lectura directa de <code>metadata.db</code></li>
+              <li>Lector EPUB, PDF y CBZ integrado</li>
+              <li>Servidor local HTTP y OPDS</li>
+            </ul>
+          </div>
+
+          <div class="hero-stage">
+            <div class="stage-chrome">
+              <div class="stage-tabs" role="tablist" aria-label="Vistas de FerriShelves">
+                <button
+                  type="button"
+                  class="stage-tab is-active"
+                  role="tab"
+                  aria-selected="true"
+                  data-shot="library"
+                >
+                  Biblioteca
+                </button>
+                <button
+                  type="button"
+                  class="stage-tab"
+                  role="tab"
+                  aria-selected="false"
+                  data-shot="start"
+                >
+                  Pantalla de inicio
+                </button>
+                <button
+                  type="button"
+                  class="stage-tab"
+                  role="tab"
+                  aria-selected="false"
+                  data-shot="reader"
+                >
+                  Lector nativo
+                </button>
+              </div>
+              <button
+                type="button"
+                class="stage-zoom"
+                id="hero-zoom-btn"
+                aria-label="Ampliar captura actual"
+              >
+                Ampliar ↗
+              </button>
+            </div>
+            <button
+              type="button"
+              class="stage-frame"
+              id="hero-stage-trigger"
+              aria-label="Abrir captura de FerriShelves a pantalla completa"
+            >
+              <img
+                id="hero-shot-img"
+                src="assets/library.png"
+                alt="Vista principal de la biblioteca en FerriShelves con navegador de etiquetas, tabla de libros e inspector lateral"
+                width="1792"
+                height="1120"
+                fetchpriority="high"
+              />
+            </button>
+            <p class="stage-caption" id="hero-shot-caption">
+              Espacio de trabajo principal con bibliotecas virtuales, filtros instantáneos, tabla
+              ordenable e inspector de metadatos y formatos.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- METRICS STRIP -->
+      <section class="metrics" aria-label="Indicadores clave">
+        <div class="container metrics-grid">
+          <div class="metric-card reveal">
+            <span class="metric-value">18 MB</span>
+            <span class="metric-label">Ejecutable nativo sin runtime pesado ni Electron</span>
+          </div>
+          <div class="metric-card reveal">
+            <span class="metric-value">62+</span>
+            <span class="metric-label">Extensiones reconocidas entre libros, cómics y documentos</span>
+          </div>
+          <div class="metric-card reveal">
+            <span class="metric-value">100%</span>
+            <span class="metric-label">Compatible con bibliotecas y <code>metadata.db</code> de Calibre</span>
+          </div>
+          <div class="metric-card reveal">
+            <span class="metric-value">4 vistas</span>
+            <span class="metric-label">Lista, Cuadrícula de portadas, Estantería y Navegador</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- FEATURES -->
+      <section class="section" id="caracteristicas">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Diseñada para coleccionistas y lectores exigentes</span>
+            <h2>Todo el poder de un estudio editorial, sin la lentitud de siempre</h2>
+            <p>
+              Construida desde cero en Rust con SQLite embebido y renderizado nativo para que
+              gestionar miles de libros se sienta tan inmediato como abrir una nota.
+            </p>
+          </div>
+
+          <div class="features-grid">
+            <article class="feature-card reveal">
+              <div class="feature-icon" aria-hidden="true">⚡</div>
+              <h3>Cero bloqueos en OneDrive y NAS</h3>
+              <p>
+                Al abrir una biblioteca solo lee <code>metadata.db</code> en segundo plano, sin
+                recorrer miles de carpetas por red. Las portadas se cargan de forma asíncrona con
+                caché local en SSD.
+              </p>
+            </article>
+
+            <article class="feature-card reveal">
+              <div class="feature-icon" aria-hidden="true">📚</div>
+              <h3>Pantalla de inicio y librerías recientes</h3>
+              <p>
+                Guarda automáticamente la ubicación, fecha y total de libros de cada biblioteca que
+                abras. Cambia entre colecciones con un clic o crea una nueva base de datos SQLite en
+                segundos.
+              </p>
+            </article>
+
+            <article class="feature-card reveal">
+              <div class="feature-icon" aria-hidden="true">📖</div>
+              <h3>Lector nativo multicapítulo</h3>
+              <p>
+                Lee EPUB completos con tabla de contenidos, PDF multipágina con renderizado
+                virtualizado, cómics CBZ y documentos MOBI, AZW3, DOC, DOCX, ODT, FB2 y RTF sin
+                salir de la app.
+              </p>
+            </article>
+
+            <article class="feature-card reveal">
+              <div class="feature-icon" aria-hidden="true">🔍</div>
+              <h3>Búsqueda avanzada y texto completo</h3>
+              <p>
+                Filtra al instante con expresiones booleanas tipo Calibre
+                (<code>author:</code>, <code>tag:</code>, <code>rating:&gt;=4</code>,
+                <code>format:epub</code>), bibliotecas virtuales y búsqueda de pasajes dentro del
+                texto.
+              </p>
+            </article>
+
+            <article class="feature-card reveal">
+              <div class="feature-icon" aria-hidden="true">🛠️</div>
+              <h3>Conversor, editor ePub y reescaneo</h3>
+              <p>
+                Convierte entre EPUB, PDF, HTML, Markdown y TXT, edita XHTML/CSS y el índice de
+                contenidos, pule metadatos y recupera carpetas huérfanas con sus archivos
+                <code>metadata.opf</code>.
+              </p>
+            </article>
+
+            <article class="feature-card reveal">
+              <div class="feature-icon" aria-hidden="true">📡</div>
+              <h3>Servidor HTTP y catálogo OPDS</h3>
+              <p>
+                Comparte tu biblioteca en tu red local con un clic para descargar y leer libros
+                directamente desde tu Kobo, Kindle, tablet o teléfono móvil.
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- SCREENSHOTS SHOWCASE -->
+      <section class="section section-alt" id="pantallas">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Capturas reales de FerriShelves v1.0</span>
+            <h2>Una interfaz moderna, limpia y coherente de principio a fin</h2>
+            <p>
+              Haz clic en cualquiera de las pantallas para inspeccionar los detalles a tamaño
+              completo.
+            </p>
+          </div>
+
+          <div class="gallery-grid">
+            <figure class="shot-card reveal">
+              <button
+                type="button"
+                class="shot-button"
+                data-lightbox-index="0"
+                aria-label="Ampliar captura de la biblioteca principal"
+              >
+                <img
+                  src="assets/library.png"
+                  alt="Biblioteca principal de FerriShelves mostrando tabla ordenable, etiquetas e inspector de portadas"
+                  width="1792"
+                  height="1120"
+                  loading="lazy"
+                />
+                <span class="shot-badge">Ver en grande</span>
+              </button>
+              <figcaption>
+                <h3>Biblioteca principal e Inspector</h3>
+                <p>
+                  Navegador de etiquetas y bibliotecas virtuales a la izquierda, catálogo instantáneo
+                  en el centro e inspector con portada, estrellas editables y apertura directa por
+                  formato.
+                </p>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-card reveal">
+              <button
+                type="button"
+                class="shot-button"
+                data-lightbox-index="1"
+                aria-label="Ampliar captura de la pantalla de inicio"
+              >
+                <img
+                  src="assets/start.png"
+                  alt="Pantalla de inicio de FerriShelves con barra lateral azul, accesos rápidos y lista de librerías recientes"
+                  width="1792"
+                  height="1120"
+                  loading="lazy"
+                />
+                <span class="shot-badge">Ver en grande</span>
+              </button>
+              <figcaption>
+                <h3>Pantalla de inicio con librerías recientes</h3>
+                <p>
+                  Accede a tus ubicaciones recientes con ruta, fecha y número de libros, abre
+                  carpetas de Calibre con <code>Ctrl+O</code> o explora cualquiera de las cuatro
+                  vistas de estudio.
+                </p>
+              </figcaption>
+            </figure>
+
+            <figure class="shot-card reveal">
+              <button
+                type="button"
+                class="shot-button"
+                data-lightbox-index="2"
+                aria-label="Ampliar captura del lector nativo"
+              >
+                <img
+                  src="assets/reader.png"
+                  alt="Lector nativo integrado de FerriShelves leyendo un EPUB con índice de capítulos y notas"
+                  width="1792"
+                  height="1120"
+                  loading="lazy"
+                />
+                <span class="shot-badge">Ver en grande</span>
+              </button>
+              <figcaption>
+                <h3>Lector nativo sin distracciones</h3>
+                <p>
+                  Lectura continua multicapítulo con barra lateral de índice, marcadores, búsqueda
+                  interna y 4 temas tipográficos (Obsidian, Warm Sepia, Crisp Paper y Midnight).
+                </p>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <!-- FORMATS FILTER -->
+      <section class="section" id="formatos">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Compatibilidad real</span>
+            <h2>Tus libros, cómics y documentos en un solo lugar</h2>
+            <p>Filtra por categoría para ver los formatos soportados de forma nativa.</p>
+          </div>
+
+          <div class="filter-bar" role="group" aria-label="Filtrar formatos por categoría">
+            <button type="button" class="filter-pill is-active" data-filter="all">Todos</button>
+            <button type="button" class="filter-pill" data-filter="ebook">E-Books</button>
+            <button type="button" class="filter-pill" data-filter="document">Documentos</button>
+            <button type="button" class="filter-pill" data-filter="comic">Cómics</button>
+            <button type="button" class="filter-pill" data-filter="convert">Conversión</button>
+          </div>
+
+          <ul class="format-cloud" id="format-cloud">
+            <li data-cats="ebook convert">EPUB</li>
+            <li data-cats="ebook document convert">PDF</li>
+            <li data-cats="ebook convert">AZW3</li>
+            <li data-cats="ebook convert">MOBI</li>
+            <li data-cats="ebook convert">KEPUB</li>
+            <li data-cats="comic">CBZ</li>
+            <li data-cats="comic">CBR</li>
+            <li data-cats="document convert">DOCX</li>
+            <li data-cats="document">DOC</li>
+            <li data-cats="document">ODT</li>
+            <li data-cats="document convert">RTF</li>
+            <li data-cats="ebook convert">FB2</li>
+            <li data-cats="document convert">HTML</li>
+            <li data-cats="document convert">MD</li>
+            <li data-cats="document convert">TXT</li>
+            <li data-cats="ebook">DJVU</li>
+            <li data-cats="ebook">PDR / MBP</li>
+            <li data-cats="ebook">KFX</li>
+          </ul>
+        </div>
+      </section>
+
+      <!-- PERFORMANCE COMPARISON -->
+      <section class="section section-alt" id="rendimiento">
+        <div class="container">
+          <div class="section-head">
+            <span class="section-kicker">Ingeniería nativa</span>
+            <h2>Por qué elegir una aplicación en Rust puro</h2>
+          </div>
+
+          <div class="table-wrap reveal">
+            <table class="compare-table">
+              <thead>
+                <tr>
+                  <th scope="col">Aspecto</th>
+                  <th scope="col">FerriShelves (Rust nativo)</th>
+                  <th scope="col">Gestores clásicos / Electron</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row">Tamaño de distribución</th>
+                  <td><strong class="good">~18 MB (8 MB comprimido)</strong></td>
+                  <td>150 – 450 MB</td>
+                </tr>
+                <tr>
+                  <th scope="row">Carga en carpetas OneDrive / red</th>
+                  <td><strong class="good">Lectura exclusiva de SQLite en segundo plano</strong></td>
+                  <td>Bloqueos al consultar archivos uno a uno</td>
+                </tr>
+                <tr>
+                  <th scope="row">Interfaz gráfica</th>
+                  <td><strong class="good">Renderizado directo en GPU (60+ FPS)</strong></td>
+                  <td>DOM pesado o widgets heredados</td>
+                </tr>
+                <tr>
+                  <th scope="row">Compatibilidad de datos</th>
+                  <td><strong class="good">Lee y escribe <code>metadata.db</code> de Calibre</strong></td>
+                  <td>Base de datos propia o acoplada</td>
+                </tr>
+                <tr>
+                  <th scope="row">Privacidad</th>
+                  <td><strong class="good">100% local, sin telemetría ni cuentas</strong></td>
+                  <td>Variable</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- DOWNLOAD CTA -->
+      <section class="section" id="descargar">
+        <div class="container">
+          <div class="cta-banner reveal">
+            <div class="cta-copy">
+              <span class="section-kicker">Lista para usar hoy mismo</span>
+              <h2>Lleva tu biblioteca al siguiente nivel con FerriShelves</h2>
+              <p>
+                Compilada sin símbolos de depuración y con optimizaciones LTO completas. Abre tu
+                carpeta actual de Calibre sin migrar ni duplicar ni un solo libro.
+              </p>
+            </div>
+            <div class="cta-actions">
+              <a
+                class="btn btn-primary"
+                href="../dist/ferrishelves-1.0.0-linux-x86_64.tar.gz"
+                download
+              >
+                Descargar para Linux x86_64 (.tar.gz)
+              </a>
+              <span class="cta-meta">v1.0.0 · 100% local · Sin instalación obligatoria</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <strong>FerriShelves</strong>
+          <span>· Estudio nativo de bibliotecas de e-books en Rust</span>
+        </div>
+        <div class="footer-links">
+          <a href="#inicio">Inicio</a>
+          <a href="#caracteristicas">Características</a>
+          <a href="#pantallas">Pantallazos</a>
+          <a href="#descargar">Descargar</a>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Native accessible lightbox dialog (Modern Web Guidance) -->
+    <dialog id="lightbox" closedby="any" aria-labelledby="lightbox-title">
+      <div class="lightbox-header">
+        <h1 id="lightbox-title">Vista ampliada</h1>
+        <div class="lightbox-controls">
+          <button type="button" class="btn btn-secondary btn-sm" id="lightbox-prev">
+            ← Anterior
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" id="lightbox-next">
+            Siguiente →
+          </button>
+          <form method="dialog">
+            <button type="submit" class="btn btn-primary btn-sm" autofocus>Cerrar</button>
+          </form>
+        </div>
+      </div>
+      <div class="lightbox-body">
+        <img id="lightbox-img" src="assets/library.png" alt="" width="1792" height="1120" />
+        <p id="lightbox-caption"></p>
+      </div>
+    </dialog>
+
+    <script src="app.js" defer></script>
+  </body>
+</html>
