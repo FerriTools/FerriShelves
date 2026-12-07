@@ -18,11 +18,11 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <a class="skip-link" href="#contenido">Saltar al contenido principal</a>
+    <a class="skip-link" href="#contenido" data-i18n="skip_link">Saltar al contenido principal</a>
 
     <header class="site-header">
       <div class="container header-inner">
-        <a class="brand" href="#inicio" aria-label="FerriShelves inicio">
+        <a class="brand" href="#inicio" aria-label="FerriShelves">
           <svg
             class="brand-mark"
             width="28"
@@ -50,19 +50,26 @@
           <span class="brand-version">v1.0</span>
         </a>
 
-        <nav class="site-nav" aria-label="Navegación principal">
-          <a href="#caracteristicas">Características</a>
-          <a href="#pantallas">Pantallazos</a>
-          <a href="#formatos">Formatos</a>
-          <a href="#rendimiento">Rendimiento</a>
+        <nav class="site-nav" aria-label="Navegación principal" data-i18n-aria="nav_label">
+          <a href="#caracteristicas" data-i18n="nav_features">Características</a>
+          <a href="#pantallas" data-i18n="nav_screenshots">Pantallazos</a>
+          <a href="#formatos" data-i18n="nav_formats">Formatos</a>
+          <a href="#rendimiento" data-i18n="nav_performance">Rendimiento</a>
         </nav>
 
         <div class="header-actions">
+          <div class="lang-switch" role="group" aria-label="Idioma" data-i18n-aria="lang_label">
+            <button type="button" class="lang-btn is-active" data-lang="es" aria-pressed="true" lang="es" title="Castellano">ES</button>
+            <button type="button" class="lang-btn" data-lang="ca" aria-pressed="false" lang="ca" title="Català">CA</button>
+            <button type="button" class="lang-btn" data-lang="en" aria-pressed="false" lang="en" title="English">EN</button>
+          </div>
+
           <button
             type="button"
             class="theme-toggle"
             id="theme-toggle"
             title="Cambiar entre modo oscuro y claro"
+            data-i18n-title="theme_toggle_title"
           >
             <span class="theme-option theme-option--to-light">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -74,8 +81,8 @@
                   stroke-linecap="round"
                 />
               </svg>
-              <span class="sr-only">Cambiar a tema claro</span>
-              <span aria-hidden="true">Claro</span>
+              <span class="sr-only" data-i18n="theme_to_light_sr">Cambiar a tema claro</span>
+              <span aria-hidden="true" data-i18n="theme_light">Claro</span>
             </span>
             <span class="theme-option theme-option--to-dark">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -86,12 +93,12 @@
                   stroke-linejoin="round"
                 />
               </svg>
-              <span class="sr-only">Cambiar a tema oscuro</span>
-              <span aria-hidden="true">Oscuro</span>
+              <span class="sr-only" data-i18n="theme_to_dark_sr">Cambiar a tema oscuro</span>
+              <span aria-hidden="true" data-i18n="theme_dark">Oscuro</span>
             </span>
           </button>
 
-          <a class="btn btn-primary btn-sm" href="#descargar">Descargar</a>
+          <a class="btn btn-primary btn-sm" href="#descargar" data-i18n="nav_download">Descargar</a>
         </div>
       </div>
     </header>
@@ -103,26 +110,23 @@
           <div class="hero-copy">
             <div class="eyebrow">
               <span class="eyebrow-dot" aria-hidden="true"></span>
-              100% Rust nativo · Compatible con Calibre
+              <span data-i18n="hero_eyebrow">100% Rust nativo · Compatible con Calibre</span>
             </div>
             <h1>
-              Tu biblioteca de e-books, <span class="text-accent">a velocidad nativa</span>.
+              <span data-i18n="hero_title_before">Tu biblioteca de e-books, </span><span class="text-accent" data-i18n="hero_title_accent">a velocidad nativa</span><span data-i18n="hero_title_after">.</span>
             </h1>
-            <p class="hero-lead">
-              <strong>FerriShelves</strong> organiza, convierte y lee toda tu colección de libros
-              electrónicos en una aplicación de escritorio ultraligera con interfaz acelerada por
-              GPU. Abre bibliotecas de Calibre con miles de libros al instante —incluso alojadas en
-              OneDrive o NAS— sin congelaciones ni dependencias pesadas.
+            <p class="hero-lead" data-i18n="hero_lead">
+              FerriShelves organiza, convierte y lee toda tu colección de libros electrónicos en una aplicación de escritorio ultraligera con interfaz acelerada por GPU. Abre bibliotecas de Calibre con miles de libros al instante —incluso alojadas en OneDrive o NAS— sin congelaciones ni dependencias pesadas.
             </p>
             <div class="hero-cta">
-              <a class="btn btn-primary" href="#descargar">Descargar versión v1.0</a>
-              <a class="btn btn-secondary" href="#pantallas">Ver pantallazos</a>
+              <a class="btn btn-primary" href="#descargar" data-i18n="hero_cta_primary">Descargar versión v1.0</a>
+              <a class="btn btn-secondary" href="#pantallas" data-i18n="hero_cta_secondary">Ver pantallazos</a>
             </div>
             <ul class="hero-highlights" aria-label="Ventajas rápidas">
-              <li>Binario único de ~18 MB</li>
-              <li>Lectura directa de <code>metadata.db</code></li>
-              <li>Lector EPUB, PDF y CBZ integrado</li>
-              <li>Servidor local HTTP y OPDS</li>
+              <li data-i18n="hl_1">Binario único de ~18 MB</li>
+              <li data-i18n="hl_2">Lectura directa de metadata.db</li>
+              <li data-i18n="hl_3">Lector EPUB, PDF y CBZ integrado</li>
+              <li data-i18n="hl_4">Servidor local HTTP y OPDS</li>
             </ul>
           </div>
 
@@ -135,6 +139,7 @@
                   role="tab"
                   aria-selected="true"
                   data-shot="library"
+                  data-i18n="tab_library"
                 >
                   Biblioteca
                 </button>
@@ -144,6 +149,7 @@
                   role="tab"
                   aria-selected="false"
                   data-shot="start"
+                  data-i18n="tab_start"
                 >
                   Pantalla de inicio
                 </button>
@@ -153,6 +159,7 @@
                   role="tab"
                   aria-selected="false"
                   data-shot="reader"
+                  data-i18n="tab_reader"
                 >
                   Lector nativo
                 </button>
@@ -162,6 +169,7 @@
                 class="stage-zoom"
                 id="hero-zoom-btn"
                 aria-label="Ampliar captura actual"
+                data-i18n="stage_zoom"
               >
                 Ampliar ↗
               </button>
@@ -194,19 +202,19 @@
         <div class="container metrics-grid">
           <div class="metric-card reveal">
             <span class="metric-value">18 MB</span>
-            <span class="metric-label">Ejecutable nativo sin runtime pesado ni Electron</span>
+            <span class="metric-label" data-i18n="metric_1">Ejecutable nativo sin runtime pesado ni Electron</span>
           </div>
           <div class="metric-card reveal">
             <span class="metric-value">62+</span>
-            <span class="metric-label">Extensiones reconocidas entre libros, cómics y documentos</span>
+            <span class="metric-label" data-i18n="metric_2">Extensiones reconocidas entre libros, cómics y documentos</span>
           </div>
           <div class="metric-card reveal">
             <span class="metric-value">100%</span>
-            <span class="metric-label">Compatible con bibliotecas y <code>metadata.db</code> de Calibre</span>
+            <span class="metric-label" data-i18n="metric_3">Compatible con bibliotecas y metadata.db de Calibre</span>
           </div>
           <div class="metric-card reveal">
-            <span class="metric-value">4 vistas</span>
-            <span class="metric-label">Lista, Cuadrícula de portadas, Estantería y Navegador</span>
+            <span class="metric-value" data-i18n="metric_4_val">4 vistas</span>
+            <span class="metric-label" data-i18n="metric_4">Lista, Cuadrícula de portadas, Estantería y Navegador</span>
           </div>
         </div>
       </section>
@@ -215,9 +223,9 @@
       <section class="section" id="caracteristicas">
         <div class="container">
           <div class="section-head">
-            <span class="section-kicker">Diseñada para coleccionistas y lectores exigentes</span>
-            <h2>Todo el poder de un estudio editorial, sin la lentitud de siempre</h2>
-            <p>
+            <span class="section-kicker" data-i18n="feat_kicker">Diseñada para coleccionistas y lectores exigentes</span>
+            <h2 data-i18n="feat_title">Todo el poder de un estudio editorial, sin la lentitud de siempre</h2>
+            <p data-i18n="feat_lead">
               Construida desde cero en Rust con SQLite embebido y renderizado nativo para que
               gestionar miles de libros se sienta tan inmediato como abrir una nota.
             </p>
@@ -226,61 +234,49 @@
           <div class="features-grid">
             <article class="feature-card reveal">
               <div class="feature-icon" aria-hidden="true">⚡</div>
-              <h3>Cero bloqueos en OneDrive y NAS</h3>
-              <p>
-                Al abrir una biblioteca solo lee <code>metadata.db</code> en segundo plano, sin
-                recorrer miles de carpetas por red. Las portadas se cargan de forma asíncrona con
-                caché local en SSD.
+              <h3 data-i18n="f1_title">Cero bloqueos en OneDrive y NAS</h3>
+              <p data-i18n="f1_desc">
+                Al abrir una biblioteca solo lee metadata.db en segundo plano, sin recorrer miles de carpetas por red. Las portadas se cargan de forma asíncrona con caché local en SSD.
               </p>
             </article>
 
             <article class="feature-card reveal">
               <div class="feature-icon" aria-hidden="true">📚</div>
-              <h3>Pantalla de inicio y librerías recientes</h3>
-              <p>
-                Guarda automáticamente la ubicación, fecha y total de libros de cada biblioteca que
-                abras. Cambia entre colecciones con un clic o crea una nueva base de datos SQLite en
-                segundos.
+              <h3 data-i18n="f2_title">Pantalla de inicio y librerías recientes</h3>
+              <p data-i18n="f2_desc">
+                Guarda automáticamente la ubicación, fecha y total de libros de cada biblioteca que abras. Cambia entre colecciones con un clic o crea una nueva base de datos SQLite en segundos.
               </p>
             </article>
 
             <article class="feature-card reveal">
               <div class="feature-icon" aria-hidden="true">📖</div>
-              <h3>Lector nativo multicapítulo</h3>
-              <p>
-                Lee EPUB completos con tabla de contenidos, PDF multipágina con renderizado
-                virtualizado, cómics CBZ y documentos MOBI, AZW3, DOC, DOCX, ODT, FB2 y RTF sin
-                salir de la app.
+              <h3 data-i18n="f3_title">Lector nativo multicapítulo</h3>
+              <p data-i18n="f3_desc">
+                Lee EPUB completos con tabla de contenidos, PDF multipágina con renderizado virtualizado, cómics CBZ y documentos MOBI, AZW3, DOC, DOCX, ODT, FB2 y RTF sin salir de la app.
               </p>
             </article>
 
             <article class="feature-card reveal">
               <div class="feature-icon" aria-hidden="true">🔍</div>
-              <h3>Búsqueda avanzada y texto completo</h3>
-              <p>
-                Filtra al instante con expresiones booleanas tipo Calibre
-                (<code>author:</code>, <code>tag:</code>, <code>rating:&gt;=4</code>,
-                <code>format:epub</code>), bibliotecas virtuales y búsqueda de pasajes dentro del
-                texto.
+              <h3 data-i18n="f4_title">Búsqueda avanzada y texto completo</h3>
+              <p data-i18n="f4_desc">
+                Filtra al instante con expresiones booleanas tipo Calibre (author:, tag:, rating:&gt;=4, format:epub), bibliotecas virtuales y búsqueda de pasajes dentro del texto.
               </p>
             </article>
 
             <article class="feature-card reveal">
               <div class="feature-icon" aria-hidden="true">🛠️</div>
-              <h3>Conversor, editor ePub y reescaneo</h3>
-              <p>
-                Convierte entre EPUB, PDF, HTML, Markdown y TXT, edita XHTML/CSS y el índice de
-                contenidos, pule metadatos y recupera carpetas huérfanas con sus archivos
-                <code>metadata.opf</code>.
+              <h3 data-i18n="f5_title">Conversor, editor ePub y reparación SQLite</h3>
+              <p data-i18n="f5_desc">
+                Convierte entre EPUB, PDF, HTML, Markdown y TXT, edita XHTML/CSS y el índice, reescanea carpetas huérfanas y repara bases de datos dañadas reconstruyéndolas desde metadata.opf.
               </p>
             </article>
 
             <article class="feature-card reveal">
               <div class="feature-icon" aria-hidden="true">📡</div>
-              <h3>Servidor HTTP y catálogo OPDS</h3>
-              <p>
-                Comparte tu biblioteca en tu red local con un clic para descargar y leer libros
-                directamente desde tu Kobo, Kindle, tablet o teléfono móvil.
+              <h3 data-i18n="f6_title">Servidor HTTP y catálogo OPDS</h3>
+              <p data-i18n="f6_desc">
+                Comparte tu biblioteca en tu red local con un clic para descargar y leer libros directamente desde tu Kobo, Kindle, tablet o teléfono móvil.
               </p>
             </article>
           </div>
@@ -291,11 +287,10 @@
       <section class="section section-alt" id="pantallas">
         <div class="container">
           <div class="section-head">
-            <span class="section-kicker">Capturas reales de FerriShelves v1.0</span>
-            <h2>Una interfaz moderna, limpia y coherente de principio a fin</h2>
-            <p>
-              Haz clic en cualquiera de las pantallas para inspeccionar los detalles a tamaño
-              completo.
+            <span class="section-kicker" data-i18n="gal_kicker">Capturas reales de FerriShelves v1.0</span>
+            <h2 data-i18n="gal_title">Una interfaz moderna, limpia y coherente de principio a fin</h2>
+            <p data-i18n="gal_lead">
+              Haz clic en cualquiera de las pantallas para inspeccionar los detalles a tamaño completo.
             </p>
           </div>
 
@@ -314,14 +309,12 @@
                   height="1120"
                   loading="lazy"
                 />
-                <span class="shot-badge">Ver en grande</span>
+                <span class="shot-badge" data-i18n="shot_badge">Ver en grande</span>
               </button>
               <figcaption>
-                <h3>Biblioteca principal e Inspector</h3>
-                <p>
-                  Navegador de etiquetas y bibliotecas virtuales a la izquierda, catálogo instantáneo
-                  en el centro e inspector con portada, estrellas editables y apertura directa por
-                  formato.
+                <h3 data-i18n="s1_title">Biblioteca principal e Inspector</h3>
+                <p data-i18n="s1_desc">
+                  Navegador de etiquetas y bibliotecas virtuales a la izquierda, catálogo instantáneo en el centro e inspector con portada, estrellas editables y apertura directa por formato.
                 </p>
               </figcaption>
             </figure>
@@ -340,14 +333,12 @@
                   height="1120"
                   loading="lazy"
                 />
-                <span class="shot-badge">Ver en grande</span>
+                <span class="shot-badge" data-i18n="shot_badge">Ver en grande</span>
               </button>
               <figcaption>
-                <h3>Pantalla de inicio con librerías recientes</h3>
-                <p>
-                  Accede a tus ubicaciones recientes con ruta, fecha y número de libros, abre
-                  carpetas de Calibre con <code>Ctrl+O</code> o explora cualquiera de las cuatro
-                  vistas de estudio.
+                <h3 data-i18n="s2_title">Pantalla de inicio con librerías recientes</h3>
+                <p data-i18n="s2_desc">
+                  Accede a tus ubicaciones recientes con ruta, fecha y número de libros, abre carpetas de Calibre con Ctrl+O o explora cualquiera de las cuatro vistas de estudio.
                 </p>
               </figcaption>
             </figure>
@@ -366,13 +357,12 @@
                   height="1120"
                   loading="lazy"
                 />
-                <span class="shot-badge">Ver en grande</span>
+                <span class="shot-badge" data-i18n="shot_badge">Ver en grande</span>
               </button>
               <figcaption>
-                <h3>Lector nativo sin distracciones</h3>
-                <p>
-                  Lectura continua multicapítulo con barra lateral de índice, marcadores, búsqueda
-                  interna y 4 temas tipográficos (Obsidian, Warm Sepia, Crisp Paper y Midnight).
+                <h3 data-i18n="s3_title">Lector nativo sin distracciones</h3>
+                <p data-i18n="s3_desc">
+                  Lectura continua multicapítulo con barra lateral de índice, marcadores, búsqueda interna y 4 temas tipográficos (Obsidian, Warm Sepia, Crisp Paper y Midnight).
                 </p>
               </figcaption>
             </figure>
@@ -384,17 +374,17 @@
       <section class="section" id="formatos">
         <div class="container">
           <div class="section-head">
-            <span class="section-kicker">Compatibilidad real</span>
-            <h2>Tus libros, cómics y documentos en un solo lugar</h2>
-            <p>Filtra por categoría para ver los formatos soportados de forma nativa.</p>
+            <span class="section-kicker" data-i18n="fmt_kicker">Compatibilidad real</span>
+            <h2 data-i18n="fmt_title">Tus libros, cómics y documentos en un solo lugar</h2>
+            <p data-i18n="fmt_lead">Filtra por categoría para ver los formatos soportados de forma nativa.</p>
           </div>
 
           <div class="filter-bar" role="group" aria-label="Filtrar formatos por categoría">
-            <button type="button" class="filter-pill is-active" data-filter="all">Todos</button>
-            <button type="button" class="filter-pill" data-filter="ebook">E-Books</button>
-            <button type="button" class="filter-pill" data-filter="document">Documentos</button>
-            <button type="button" class="filter-pill" data-filter="comic">Cómics</button>
-            <button type="button" class="filter-pill" data-filter="convert">Conversión</button>
+            <button type="button" class="filter-pill is-active" data-filter="all" data-i18n="flt_all">Todos</button>
+            <button type="button" class="filter-pill" data-filter="ebook" data-i18n="flt_ebook">E-Books</button>
+            <button type="button" class="filter-pill" data-filter="document" data-i18n="flt_doc">Documentos</button>
+            <button type="button" class="filter-pill" data-filter="comic" data-i18n="flt_comic">Cómics</button>
+            <button type="button" class="filter-pill" data-filter="convert" data-i18n="flt_convert">Conversión</button>
           </div>
 
           <ul class="format-cloud" id="format-cloud">
@@ -424,44 +414,44 @@
       <section class="section section-alt" id="rendimiento">
         <div class="container">
           <div class="section-head">
-            <span class="section-kicker">Ingeniería nativa</span>
-            <h2>Por qué elegir una aplicación en Rust puro</h2>
+            <span class="section-kicker" data-i18n="perf_kicker">Ingeniería nativa</span>
+            <h2 data-i18n="perf_title">Por qué elegir una aplicación en Rust puro</h2>
           </div>
 
           <div class="table-wrap reveal">
             <table class="compare-table">
               <thead>
                 <tr>
-                  <th scope="col">Aspecto</th>
-                  <th scope="col">FerriShelves (Rust nativo)</th>
-                  <th scope="col">Gestores clásicos / Electron</th>
+                  <th scope="col" data-i18n="th_aspect">Aspecto</th>
+                  <th scope="col" data-i18n="th_fs">FerriShelves (Rust nativo)</th>
+                  <th scope="col" data-i18n="th_other">Gestores clásicos / Electron</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
-                  <th scope="row">Tamaño de distribución</th>
-                  <td><strong class="good">~18 MB (8 MB comprimido)</strong></td>
-                  <td>150 – 450 MB</td>
+                  <th scope="row" data-i18n="r1_k">Tamaño de distribución</th>
+                  <td><strong class="good" data-i18n="r1_fs">~18 MB (8 MB comprimido)</strong></td>
+                  <td data-i18n="r1_o">150 – 450 MB</td>
                 </tr>
                 <tr>
-                  <th scope="row">Carga en carpetas OneDrive / red</th>
-                  <td><strong class="good">Lectura exclusiva de SQLite en segundo plano</strong></td>
-                  <td>Bloqueos al consultar archivos uno a uno</td>
+                  <th scope="row" data-i18n="r2_k">Carga en carpetas OneDrive / red</th>
+                  <td><strong class="good" data-i18n="r2_fs">Lectura exclusiva de SQLite en segundo plano</strong></td>
+                  <td data-i18n="r2_o">Bloqueos al consultar archivos uno a uno</td>
                 </tr>
                 <tr>
-                  <th scope="row">Interfaz gráfica</th>
-                  <td><strong class="good">Renderizado directo en GPU (60+ FPS)</strong></td>
-                  <td>DOM pesado o widgets heredados</td>
+                  <th scope="row" data-i18n="r3_k">Interfaz gráfica</th>
+                  <td><strong class="good" data-i18n="r3_fs">Renderizado directo en GPU (60+ FPS)</strong></td>
+                  <td data-i18n="r3_o">DOM pesado o widgets heredados</td>
                 </tr>
                 <tr>
-                  <th scope="row">Compatibilidad de datos</th>
-                  <td><strong class="good">Lee y escribe <code>metadata.db</code> de Calibre</strong></td>
-                  <td>Base de datos propia o acoplada</td>
+                  <th scope="row" data-i18n="r4_k">Compatibilidad de datos</th>
+                  <td><strong class="good" data-i18n="r4_fs">Lee y escribe metadata.db de Calibre</strong></td>
+                  <td data-i18n="r4_o">Base de datos propia o acoplada</td>
                 </tr>
                 <tr>
-                  <th scope="row">Privacidad</th>
-                  <td><strong class="good">100% local, sin telemetría ni cuentas</strong></td>
-                  <td>Variable</td>
+                  <th scope="row" data-i18n="r5_k">Privacidad</th>
+                  <td><strong class="good" data-i18n="r5_fs">100% local, sin telemetría ni cuentas</strong></td>
+                  <td data-i18n="r5_o">Variable</td>
                 </tr>
               </tbody>
             </table>
@@ -474,9 +464,9 @@
         <div class="container">
           <div class="cta-banner reveal">
             <div class="cta-copy">
-              <span class="section-kicker">Lista para usar hoy mismo</span>
-              <h2>Lleva tu biblioteca al siguiente nivel con FerriShelves</h2>
-              <p>
+              <span class="section-kicker" data-i18n="cta_kicker">Lista para usar hoy mismo</span>
+              <h2 data-i18n="cta_title">Lleva tu biblioteca al siguiente nivel con FerriShelves</h2>
+              <p data-i18n="cta_desc">
                 Compilada sin símbolos de depuración y con optimizaciones LTO completas. Abre tu
                 carpeta actual de Calibre sin migrar ni duplicar ni un solo libro.
               </p>
@@ -486,10 +476,11 @@
                 class="btn btn-primary"
                 href="../dist/ferrishelves-1.0.0-linux-x86_64.tar.gz"
                 download
+                data-i18n="cta_btn"
               >
                 Descargar para Linux x86_64 (.tar.gz)
               </a>
-              <span class="cta-meta">v1.0.0 · 100% local · Sin instalación obligatoria</span>
+              <span class="cta-meta" data-i18n="cta_meta">v1.0.0 · Linux, Windows y macOS · 100% local</span>
             </div>
           </div>
         </div>
@@ -500,13 +491,13 @@
       <div class="container footer-inner">
         <div class="footer-brand">
           <strong>FerriShelves</strong>
-          <span>· Estudio nativo de bibliotecas de e-books en Rust</span>
+          <span data-i18n="footer_tagline">· Estudio nativo de bibliotecas de e-books en Rust</span>
         </div>
         <div class="footer-links">
-          <a href="#inicio">Inicio</a>
-          <a href="#caracteristicas">Características</a>
-          <a href="#pantallas">Pantallazos</a>
-          <a href="#descargar">Descargar</a>
+          <a href="#inicio" data-i18n="footer_home">Inicio</a>
+          <a href="#caracteristicas" data-i18n="nav_features">Características</a>
+          <a href="#pantallas" data-i18n="nav_screenshots">Pantallazos</a>
+          <a href="#descargar" data-i18n="nav_download">Descargar</a>
         </div>
       </div>
     </footer>
@@ -516,14 +507,14 @@
       <div class="lightbox-header">
         <h1 id="lightbox-title">Vista ampliada</h1>
         <div class="lightbox-controls">
-          <button type="button" class="btn btn-secondary btn-sm" id="lightbox-prev">
+          <button type="button" class="btn btn-secondary btn-sm" id="lightbox-prev" data-i18n="lb_prev">
             ← Anterior
           </button>
-          <button type="button" class="btn btn-secondary btn-sm" id="lightbox-next">
+          <button type="button" class="btn btn-secondary btn-sm" id="lightbox-next" data-i18n="lb_next">
             Siguiente →
           </button>
           <form method="dialog">
-            <button type="submit" class="btn btn-primary btn-sm" autofocus>Cerrar</button>
+            <button type="submit" class="btn btn-primary btn-sm" autofocus data-i18n="lb_close">Cerrar</button>
           </form>
         </div>
       </div>
