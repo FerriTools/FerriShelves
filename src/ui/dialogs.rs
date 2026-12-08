@@ -1857,7 +1857,7 @@ pub fn show_active_dialog(
                             ui.spinner();
                             ui.label(
                                 RichText::new(
-                                    "Backing up metadata.db & rebuilding clean SQLite database in background…",
+                                    "Backing up metadata.db & rebuilding clean SQLite database…",
                                 )
                                 .font(FontId::monospace(11.0))
                                 .color(palette.amber),

@@ -33,7 +33,6 @@ pub fn show_start_screen(
     active_library_name: &str,
     has_active_library: bool,
     recent_libraries: &[RecentLibrary],
-    loading_status: Option<&str>,
     load_error: Option<&(PathBuf, String)>,
     total_book_count: usize,
 ) -> StartScreenActions {
@@ -312,28 +311,8 @@ pub fn show_start_screen(
                         .color(palette.text_secondary),
                     );
 
-                    // Inline loading or error feedback banner right on the Start screen
-                    if let Some(status) = loading_status {
-                        ui.add_space(14.0);
-                        egui::Frame::NONE
-                            .fill(palette.accent_soft)
-                            .stroke(Stroke::new(1.0_f32, palette.accent))
-                            .corner_radius(RADIUS)
-                            .inner_margin(egui::Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                ui.set_width((content_w - 28.0).max(320.0));
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new(status)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(palette.text_primary),
-                                    );
-                                });
-                            });
-                    } else if let Some((failed_dir, err_msg)) = load_error {
+                    // Inline actionable error banner if opening a library failed
+                    if let Some((failed_dir, err_msg)) = load_error {
                         ui.add_space(14.0);
                         egui::Frame::NONE
                             .fill(Color32::from_rgba_unmultiplied(

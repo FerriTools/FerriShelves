@@ -599,6 +599,12 @@ impl FerriShelvesApp {
         self.dialog.rescan_in_progress = true;
         self.dialog.rescan_report = None;
         self.rescan_rx = Some(rx);
+        self.active_conversion_label = Some(format!(
+            "Scanning {} for unindexed books…",
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("library")
+        ));
         self.notify(format!("Scanning {} for unindexed books…", dir.display()));
 
         let wake = self.egui_ctx.clone();
@@ -622,6 +628,13 @@ impl FerriShelvesApp {
         if let Some(rep) = done {
             self.rescan_rx = None;
             self.dialog.rescan_in_progress = false;
+            if self.conversion_rx.is_none()
+                && self.db_persist_rx.is_none()
+                && self.library_load_rx.is_none()
+                && self.repair_rx.is_none()
+            {
+                self.active_conversion_label = None;
+            }
             let n_books = rep.orphan_books.len();
             let n_extras = rep.extra_formats.len();
             let dirs = rep.scanned_dirs;
@@ -768,18 +781,14 @@ impl FerriShelvesApp {
         self.library_load_error = None;
         self.dialog.active = ActiveDialog::LibraryMaintenance;
         self.dialog.repair_in_progress = true;
-        self.dialog.maintenance_report = vec![
-            format!("Starting SQLite repair for: {}", dir.display()),
-            "Step 1: Creating timestamped backup (metadata.db.bak-…)…".to_owned(),
-            "Step 2: Checking integrity & salvaging/rebuilding database…".to_owned(),
-        ];
+        self.dialog.maintenance_report = vec![format!("Target folder: {}", dir.display())];
         self.active_conversion_label = Some(format!(
             "Repairing SQLite library ({})…",
             dir.file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("library")
         ));
-        self.notify(format!("Repairing SQLite library at {}…", dir.display()));
+        self.notify(format!("Repairing SQLite library ({})…", dir.display()));
         let wake = self.egui_ctx.clone();
         self.egui_ctx.request_repaint();
 
@@ -1379,18 +1388,12 @@ impl eframe::App for FerriShelvesApp {
         // 3. MAIN WORKSPACE AREA
         match self.workspace {
             WorkspaceMode::Start => {
-                let loading_status = if self.library_load_rx.is_some() {
-                    self.active_conversion_label.as_deref()
-                } else {
-                    None
-                };
                 let st = show_start_screen(
                     ctx,
                     &palette,
                     &self.library_name,
                     self.has_opened_workspace,
                     &self.recent_libraries,
-                    loading_status,
                     self.library_load_error.as_ref(),
                     self.books.len(),
                 );
@@ -1908,36 +1911,7 @@ impl eframe::App for FerriShelvesApp {
             }
         }
 
-        // 5. Floating Studio Loading Pill whenever a book or library is loading asynchronously
-        if let Some(msg) = self
-            .busy_banner
-            .clone()
-            .or_else(|| self.active_conversion_label.clone())
-        {
-            let screen = ctx.screen_rect();
-            egui::Area::new(egui::Id::new("artcraft_loading_toast"))
-                .fixed_pos(pos2(screen.center().x - 160.0, screen.top() + 92.0))
-                .order(egui::Order::Foreground)
-                .show(ctx, |ui| {
-                    egui::Frame::NONE
-                        .fill(palette.bg_elevated)
-                        .stroke(Stroke::new(1.0_f32, palette.accent))
-                        .corner_radius(RADIUS)
-                        .inner_margin(egui::Margin::symmetric(14, 8))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label(
-                                    RichText::new(msg)
-                                        .font(FontId::monospace(11.5))
-                                        .color(palette.text_primary),
-                                );
-                            });
-                        });
-                });
-        }
-
-        // 6. --screenshot automation lifecycle
+        // 5. --screenshot automation lifecycle
         self.handle_screenshot_mode(ctx);
     }
 }
