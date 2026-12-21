@@ -1,0 +1,37 @@
+name: Deploy Landing to Cloudflare
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "landing/**"
+      - "wrangler.jsonc"
+      - ".github/workflows/deploy-landing.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-landing-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      HAS_CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Deploy landing to shelves.ferritools.dev
+        if: env.HAS_CF_TOKEN == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: 7a5bcfa1ad8cfbfd395fba128cc488bd
+
+      - name: Skip notice if secret not configured
+        if: env.HAS_CF_TOKEN != 'true'
+        run: |
+          echo "Skipping GitHub Actions deploy: CLOUDFLARE_API_TOKEN secret is not set."
+          echo "Either add CLOUDFLARE_API_TOKEN as an Organization Secret in GitHub or connect this repo directly in Cloudflare Workers Builds."

@@ -1,0 +1,13 @@
+{
+  "name": "ferrishelves",
+  "compatibility_date": "2026-12-21",
+  "assets": {
+    "directory": "./landing"
+  },
+  "routes": [
+    {
+      "pattern": "shelves.ferritools.dev",
+      "custom_domain": true
+    }
+  ]
+}
