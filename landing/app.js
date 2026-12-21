@@ -106,7 +106,7 @@
       cta_desc:
         'Compilada sin símbolos de depuración y con optimizaciones LTO completas. Abre tu carpeta actual de Calibre sin migrar ni duplicar ni un solo libro.',
       cta_btn: 'Descargar para Linux x86_64 (.tar.gz)',
-      cta_meta: 'v1.0.0 · Linux, Windows y macOS · 100% local',
+      cta_meta: 'v0.1.0 · Linux, Windows y macOS · 100% local',
       footer_tagline: '· Estudio nativo de bibliotecas de e-books en Rust',
       footer_home: 'Inicio',
       lb_prev: '← Anterior',
@@ -245,7 +245,7 @@
       cta_desc:
         'Compilada sense símbols de depuració i amb optimitzacions LTO completes. Obre la teva carpeta actual de Calibre sense migrar ni duplicar cap llibre.',
       cta_btn: 'Descarregar per a Linux x86_64 (.tar.gz)',
-      cta_meta: 'v1.0.0 · Linux, Windows i macOS · 100% local',
+      cta_meta: 'v0.1.0 · Linux, Windows i macOS · 100% local',
       footer_tagline: '· Estudi natiu de biblioteques d’e-books en Rust',
       footer_home: 'Inici',
       lb_prev: '← Anterior',
@@ -384,7 +384,7 @@
       cta_desc:
         'Compiled without debug symbols and with full LTO optimizations. Open your existing Calibre folder with zero migration or duplication.',
       cta_btn: 'Download for Linux x86_64 (.tar.gz)',
-      cta_meta: 'v1.0.0 · Linux, Windows & macOS · 100% local',
+      cta_meta: 'v0.1.0 · Linux, Windows & macOS · 100% local',
       footer_tagline: '· Native Rust e-book library studio',
       footer_home: 'Home',
       lb_prev: '← Previous',

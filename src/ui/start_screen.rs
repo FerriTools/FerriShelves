@@ -1,8 +1,8 @@
-use crate::icons::{paint_icon, Icon};
+use crate::icons::{paint_animated_icon, Icon};
 use crate::model::ViewMode;
 use crate::recent::RecentLibrary;
 use crate::theme::{ArtCraftPalette, RADIUS};
-use egui::{pos2, vec2, Align2, Color32, Context, FontId, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, FontId, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use std::path::PathBuf;
 
 #[derive(Default)]
@@ -28,7 +28,7 @@ pub struct StartScreenActions {
 
 #[allow(clippy::too_many_arguments)]
 pub fn show_start_screen(
-    ctx: &Context,
+    ui: &mut Ui,
     palette: &ArtCraftPalette,
     active_library_name: &str,
     has_active_library: bool,
@@ -51,15 +51,15 @@ pub fn show_start_screen(
     let rail_muted = Color32::from_rgba_unmultiplied(216, 232, 250, 180);
     let rail_dim = Color32::from_rgba_unmultiplied(200, 220, 245, 110);
 
-    egui::SidePanel::left("start_screen_rail")
+    egui::Panel::left("start_screen_rail")
         .resizable(false)
-        .exact_width(214.0)
+        .exact_size(214.0)
         .frame(
             egui::Frame::NONE
                 .fill(rail_bg)
                 .inner_margin(egui::Margin::symmetric(12, 14)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             // Top "< Back to <Library>" + [Esc] badge (matching SliceCraft picture-5.png)
             if has_active_library {
                 let (rect, resp) =
@@ -269,7 +269,7 @@ pub fn show_start_screen(
             rail_item(
                 ui,
                 "About FerriShelves",
-                Some("1.0.0"),
+                Some(env!("CARGO_PKG_VERSION")),
                 false,
                 false,
                 rail_active,
@@ -287,7 +287,7 @@ pub fn show_start_screen(
                 .fill(palette.bg_canvas)
                 .inner_margin(egui::Margin::symmetric(34, 24)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             ScrollArea::vertical()
                 .id_salt("start_screen_scroll")
                 .auto_shrink([false, false])
@@ -474,13 +474,15 @@ pub fn show_start_screen(
                                 // Compact SliceCraft-style horizontal empty banner + inline action buttons
                                 ui.horizontal(|ui| {
                                     ui.add_space(4.0);
-                                    let (ir, _) =
+                                    let (ir, ir_resp) =
                                         ui.allocate_exact_size(vec2(26.0, 26.0), Sense::hover());
-                                    paint_icon(
-                                        ui.painter(),
+                                    paint_animated_icon(
+                                        ui,
+                                        ir_resp.id.with("empty_recent_ic"),
                                         ir.shrink(3.0),
                                         Icon::Folder,
                                         palette.accent,
+                                        ir_resp.hovered(),
                                     );
                                     ui.add_space(6.0);
                                     ui.vertical(|ui| {
@@ -547,7 +549,7 @@ pub fn show_start_screen(
                                     let rm_resp = ui
                                         .interact(
                                             rm_rect,
-                                            ui.id().with(("rm_recent", idx)),
+                                            ui.scope_id().with(("rm_recent", idx)),
                                             Sense::click(),
                                         )
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -569,11 +571,13 @@ pub fn show_start_screen(
                                         Stroke::new(1.0_f32, palette.accent),
                                         egui::StrokeKind::Inside,
                                     );
-                                    paint_icon(
-                                        ui.painter(),
-                                        ic_box.shrink(5.5),
+                                    paint_animated_icon(
+                                        ui,
+                                        resp.id.with(("recent_ic", idx)),
+                                        ic_box.shrink(5.0),
                                         Icon::Library,
                                         palette.accent,
+                                        hovered,
                                     );
 
                                     let name_x = rect.left() + 46.0;
@@ -837,11 +841,13 @@ fn start_action_card(
         pos2(rect.left() + 26.0, rect.center().y),
         vec2(20.0, 20.0),
     );
-    paint_icon(
-        ui.painter(),
+    paint_animated_icon(
+        ui,
+        resp.id.with("card_ic"),
         ic_rect,
         icon,
         if primary { palette.accent } else { palette.text_secondary },
+        resp.hovered(),
     );
 
     let text_x = rect.left() + 46.0;

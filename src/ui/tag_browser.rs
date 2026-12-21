@@ -1,4 +1,4 @@
-use crate::icons::{paint_icon, Icon};
+use crate::icons::{paint_animated_icon, Icon};
 use crate::model::{Book, CustomColumn, SavedSearch, TriFilter, VirtualLibrary};
 use crate::theme::{ArtCraftPalette, RADIUS};
 use egui::{pos2, vec2, Color32, FontId, RichText, ScrollArea, Sense, Stroke, Ui};
@@ -167,8 +167,15 @@ pub fn show_tag_browser(
         .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(vec2(15.5, 15.5), Sense::hover());
-                paint_icon(ui.painter(), ir, Icon::Library, palette.accent);
+                let (ir, ir_resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                paint_animated_icon(
+                    ui,
+                    ir_resp.id.with("lib_hdr_ic"),
+                    ir,
+                    Icon::Library,
+                    palette.accent,
+                    ir_resp.hovered(),
+                );
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new(library_name)
@@ -285,7 +292,14 @@ pub fn show_tag_browser(
                     pos2(rect.left() + 10.0, rect.center().y),
                     vec2(12.5, 12.5),
                 );
-                paint_icon(ui.painter(), ic_r, Icon::Bookmark, palette.amber);
+                paint_animated_icon(
+                    ui,
+                    resp.id.with("saved_search_ic"),
+                    ic_r,
+                    Icon::Bookmark,
+                    palette.amber,
+                    resp.hovered(),
+                );
                 ui.painter().text(
                     pos2(rect.left() + 23.0, rect.center().y),
                     egui::Align2::LEFT_CENTER,
@@ -588,7 +602,14 @@ fn category_group(
                     Some(TriFilter::Exclude) => (palette.coral, "− "),
                     None => (palette.text_muted, ""),
                 };
-                paint_icon(ui.painter(), ic_r, icon, ic_col);
+                paint_animated_icon(
+                    ui,
+                    resp.id.with("cat_ic"),
+                    ic_r,
+                    icon,
+                    ic_col,
+                    resp.hovered(),
+                );
 
                 let label = format!("{prefix}{name}");
                 ui.painter().text(
@@ -618,11 +639,9 @@ fn category_group(
             resp.context_menu(|ui| {
                 if ui.button("Filter Include / Exclude").clicked() {
                     actions.toggle_filter = Some(key.clone());
-                    ui.close_menu();
                 }
                 if ui.button("Edit Category Note…").clicked() {
                     actions.open_category_notes = Some(key.clone());
-                    ui.close_menu();
                 }
             });
         }

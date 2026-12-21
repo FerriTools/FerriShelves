@@ -1,6 +1,6 @@
 use crate::db::{
-    check_library_integrity, make_author_sort, make_title_sort, sanitize_filename,
-    LibraryRepairMode, LibraryRescanReport,
+    make_author_sort, make_title_sort, sanitize_filename, LibraryRepairMode,
+    LibraryRescanReport, RepairProgress,
 };
 use crate::ebook::{
     apply_mapper_rules, eval_template, export_catalog, fetch_news_book, generate_cover_png,
@@ -113,8 +113,11 @@ pub struct DialogState {
     pub note_text: String,
     pub rescan_report: Option<LibraryRescanReport>,
     pub rescan_in_progress: bool,
+    pub rescan_progress: Option<RepairProgress>,
     pub rescan_filter: String,
     pub repair_in_progress: bool,
+    pub repair_progress: Option<RepairProgress>,
+    pub integrity_in_progress: bool,
 }
 
 impl Default for DialogState {
@@ -160,8 +163,11 @@ impl Default for DialogState {
             note_text: String::new(),
             rescan_report: None,
             rescan_in_progress: false,
+            rescan_progress: None,
             rescan_filter: String::new(),
             repair_in_progress: false,
+            repair_progress: None,
+            integrity_in_progress: false,
         }
     }
 }
@@ -215,7 +221,10 @@ pub enum DialogOutcome {
     AddCatalogBook(Book),
     StartRescan(Option<PathBuf>),
     CommitRescanImport,
+    CancelRescan,
     StartRepair(Option<PathBuf>, LibraryRepairMode),
+    CancelRepair,
+    RunIntegrityCheck,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1425,13 +1434,53 @@ pub fn show_active_dialog(
                         }
                         if state.rescan_in_progress {
                             ui.spinner();
+                            let txt = state
+                                .rescan_progress
+                                .as_ref()
+                                .map(|p| format!("{}: {}", p.phase, p.detail))
+                                .unwrap_or_else(|| {
+                                    "Scanning folders & reading metadata.opf files…".to_owned()
+                                });
                             ui.label(
-                                RichText::new("Scanning folders & reading metadata.opf files…")
+                                RichText::new(txt)
                                     .font(FontId::monospace(10.5))
                                     .color(palette.amber),
                             );
+                            if ui
+                                .small_button("Cancel")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                outcome = DialogOutcome::CancelRescan;
+                            }
                         }
                     });
+                    if state.rescan_in_progress {
+                        if let Some(p) = &state.rescan_progress {
+                            ui.add_space(4.0);
+                            if p.total > 0 {
+                                let frac = (p.done as f32 / p.total as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .show_percentage()
+                                        .animate(true)
+                                        .text(format!(
+                                            "{} / {}  (OPF read: {})",
+                                            p.done, p.total, p.opf_read
+                                        )),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::ProgressBar::new(0.0)
+                                        .animate(true)
+                                        .text(format!(
+                                            "Dirs: {}  |  Book folders found: {}",
+                                            p.done, p.books_found
+                                        )),
+                                );
+                            }
+                        }
+                    }
 
                     ui.separator();
 
@@ -1832,12 +1881,15 @@ pub fn show_active_dialog(
                             }
                         }
                         if ui
-                            .add_enabled(!busy, egui::Button::new("Run Integrity Check"))
+                            .add_enabled(
+                                !busy && !state.integrity_in_progress,
+                                egui::Button::new("Run Integrity Check"),
+                            )
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Stage metadata.db locally (safe for OneDrive/rclone) and inspect tables + PRAGMA integrity_check(50)")
                             .clicked()
                         {
-                            state.maintenance_report =
-                                check_library_integrity(library_path.map(|p| p.as_path()), books);
+                            outcome = DialogOutcome::RunIntegrityCheck;
                         }
                         if ui
                             .add_enabled(!busy, egui::Button::new("Rescan Folder…"))
@@ -1851,13 +1903,13 @@ pub fn show_active_dialog(
                         }
                     });
 
-                    if state.repair_in_progress {
+                    if state.integrity_in_progress {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(
                                 RichText::new(
-                                    "Backing up metadata.db & rebuilding clean SQLite database…",
+                                    "Diagnosing metadata.db locally (safe for OneDrive/rclone)…",
                                 )
                                 .font(FontId::monospace(11.0))
                                 .color(palette.amber),
@@ -1865,10 +1917,82 @@ pub fn show_active_dialog(
                         });
                     }
 
+                    if state.repair_in_progress {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            let phase_txt = state
+                                .repair_progress
+                                .as_ref()
+                                .map(|p| format!("{} — {}", p.phase, p.detail))
+                                .unwrap_or_else(|| {
+                                    "Staging metadata.db locally & repairing SQLite database…"
+                                        .to_owned()
+                                });
+                            ui.label(
+                                RichText::new(phase_txt)
+                                    .font(FontId::monospace(10.8))
+                                    .color(palette.amber),
+                            );
+                            if ui
+                                .button(RichText::new("Cancel").color(palette.coral))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                outcome = DialogOutcome::CancelRepair;
+                            }
+                        });
+                        if let Some(p) = &state.repair_progress {
+                            ui.add_space(4.0);
+                            if p.total > 0 {
+                                let frac = (p.done as f32 / p.total as f32).clamp(0.0, 1.0);
+                                ui.add(
+                                    egui::ProgressBar::new(frac)
+                                        .show_percentage()
+                                        .animate(true)
+                                        .text(format!(
+                                            "{} / {}  (books: {}, OPF: {})",
+                                            p.done, p.total, p.books_found, p.opf_read
+                                        )),
+                                );
+                            } else {
+                                ui.add(
+                                    egui::ProgressBar::new(0.0)
+                                        .animate(true)
+                                        .text(format!(
+                                            "{}  (books found: {}, OPF: {})",
+                                            p.phase, p.books_found, p.opf_read
+                                        )),
+                                );
+                            }
+                        }
+                    }
+
                     ui.separator();
                     ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
                         for line in &state.maintenance_report {
-                            ui.label(RichText::new(line).font(FontId::monospace(11.0)));
+                            let trimmed = line.trim_start();
+                            let color = if trimmed.starts_with('✓') {
+                                palette.emerald
+                            } else if trimmed.starts_with('✗') {
+                                palette.coral
+                            } else if trimmed.starts_with('⚠') {
+                                palette.amber
+                            } else if trimmed.starts_with("PRAGMA integrity_check")
+                                || trimmed.starts_with("Table readability")
+                                || trimmed.starts_with("Loaded workspace")
+                                || trimmed.starts_with("Diagnostics before")
+                                || trimmed.starts_with("Warnings:")
+                            {
+                                palette.accent
+                            } else {
+                                palette.text_primary
+                            };
+                            ui.label(
+                                RichText::new(line)
+                                    .font(FontId::monospace(10.8))
+                                    .color(color),
+                            );
                         }
                     });
                 });

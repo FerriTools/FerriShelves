@@ -5,10 +5,10 @@ Este documento describe la arquitectura, convenciones, comandos y reglas de comp
 ## 1. Resumen del proyecto y stack
 
 - **Lenguaje y edición**: Rust (edition `2021`), binario único `ferrishelves` (`Cargo.toml`).
-- **Interfaz gráfica**: `eframe` / `egui` `0.31` con renderizado nativo acelerado por GPU, barra de título personalizada (`with_decorations(false)`) y temas Solid Dark / Solid Light.
-- **Base de datos**: `rusqlite` `0.32` con `bundled`, `functions` y `collation` (SQLite embebido, compatibilidad directa con `metadata.db` de Calibre).
-- **Red y servidor local**: `tiny_http` `0.12` (servidor HTTP + catálogo OPDS local, detenido por defecto) y `ureq` `2` (`tls`, descarga de feeds/catálogos).
-- **Documentos e imágenes**: `zip`, `quick-xml`, `image` (`png`, `jpeg`, `webp`, `gif`, `bmp`).
+- **Interfaz gráfica**: `eframe` / `egui` `0.38` con renderizado nativo acelerado por GPU, barra de título personalizada (`with_decorations(false)`), temas Solid Dark / Solid Light e iconos vectoriales animados de `animateicons` (`egui` + `lucide`).
+- **Base de datos**: `rusqlite` `0.43` con `bundled`, `functions` y `collation` (SQLite embebido, compatibilidad directa con `metadata.db` de Calibre).
+- **Red y servidor local**: `tiny_http` `0.12` (servidor HTTP + catálogo OPDS local, detenido por defecto) y `ureq` `3` (`rustls`, descarga de feeds/catálogos).
+- **Documentos e imágenes**: `zip` `9`, `quick-xml` `0.42`, `image` `0.25` (`png`, `jpeg`, `webp`, `gif`, `bmp`).
 - **Landing page**: HTML, CSS y JavaScript vanilla en `landing/` (multilingüe `es`/`ca`/`en`, sin dependencias ni CDNs externos).
 - **Empaquetado y CI/CD**: `.github/workflows/ci.yml`, `.github/workflows/release.yml` y `packaging/` (`.desktop`, `.svg`, Arch `PKGBUILD`).
 
@@ -55,7 +55,7 @@ sudo apt-get install -y --no-install-recommends \
 - `src/server.rs`: servidor HTTP y catálogo OPDS local (`ContentServer`).
 - `src/recent.rs`: persistencia de librerías recientes (`recent_libraries.json`).
 - `src/theme.rs`: paleta `ArtCraftPalette` (Dark/Light), radio de esquina `RADIUS = 5px`, carga de fuentes del sistema con fallback a fuentes embebidas de `egui`.
-- `src/icons.rs`: iconos vectoriales minimalistas dibujados con `egui::Painter` (trazo `1.5px`).
+- `src/icons.rs`: iconos vectoriales animados de `animateicons::egui` (`lucide`), con reproducción activada al pasar el cursor (`0%` CPU en reposo) y relleno exacto para estrellas de valoración.
 
 ### Interfaz (`src/ui/`)
 
@@ -84,7 +84,7 @@ sudo apt-get install -y --no-install-recommends \
    - `ContentServer` debe permanecer **detenido por defecto** y solo iniciarse por acción explícita del usuario. No añadas telemetría ni llamadas de red automáticas al iniciar la app.
 5. **Lenguaje visual**:
    - Respeta la paleta `ArtCraftPalette` (`src/theme.rs`), bordes hairline de `1px`, radio `RADIUS` (`5px`) y soporte tanto en modo oscuro como en modo claro.
-   - Dibuja nuevos iconos en `src/icons.rs` usando `egui::Painter` en lugar de añadir assets rasterizados innecesarios.
+   - Reutiliza o añade iconos vectoriales animados en `src/icons.rs` usando `animateicons` (`lucide`) en lugar de añadir assets rasterizados innecesarios o trazos manuales estáticos.
 6. **Herramientas externas opcionales**:
    - Herramientas como `pdfinfo`, `pdftoppm`, `pdftotext`, `antiword`, `catdoc` o `/usr/bin/ebook-convert` son opcionales en runtime; su ausencia nunca debe provocar `panic!`, sino degradar con elegancia a los extractores puros en Rust o a un mensaje claro al usuario.
 

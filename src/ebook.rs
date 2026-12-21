@@ -273,32 +273,31 @@ fn parse_epub_file(path: &Path) -> Result<ParsedEpub, String> {
         let _ = entry.read_to_string(&mut xml);
         let mut reader = Reader::from_str(&xml);
         reader.config_mut().check_end_names = false;
-        let mut buf = Vec::new();
         loop {
-            match reader.read_event_into(&mut buf) {
+            match reader.read_event() {
                 Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
-                    if e.name().as_ref().ends_with(b"rootfile") {
+                    if e.name().as_ref().ends_with("rootfile") {
                         for attr in e.attributes().flatten() {
-                            if attr.key.as_ref() == b"full-path" {
-                                opf_path = String::from_utf8_lossy(&attr.value).into_owned();
+                            if attr.key.as_ref() == "full-path" {
+                                opf_path = attr.value.into_owned();
                             }
                         }
                     }
                 }
-                Ok(Event::Eof) => break,
-                Err(_) => break,
+                Ok(Event::Eof) | Err(_) => break,
                 _ => {}
             }
-            buf.clear();
         }
     }
 
     if opf_path.is_empty() {
         for i in 0..archive.len() {
             if let Ok(f) = archive.by_index(i) {
-                if f.name().ends_with(".opf") {
-                    opf_path = f.name().to_owned();
-                    break;
+                if let Ok(fname) = f.name() {
+                    if fname.ends_with(".opf") {
+                        opf_path = fname.into_owned();
+                        break;
+                    }
                 }
             }
         }
@@ -331,40 +330,51 @@ fn parse_epub_file(path: &Path) -> Result<ParsedEpub, String> {
             let _ = entry.read_to_string(&mut xml);
             let mut reader = Reader::from_str(&xml);
             reader.config_mut().check_end_names = false;
-            let mut buf = Vec::new();
             let mut cur_tag = String::new();
+            let mut cur_text = String::new();
 
             loop {
-                match reader.read_event_into(&mut buf) {
+                match reader.read_event() {
                     Ok(Event::Start(e)) => {
-                        let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                        cur_tag = name.rsplit(':').next().unwrap_or(&name).to_ascii_lowercase();
+                        let qname = e.name();
+                        let name = qname.as_ref();
+                        cur_tag = name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase();
+                        cur_text.clear();
                         if cur_tag == "item" {
                             parse_opf_item(&e, &mut manifest, &mut cover_href);
                         } else if cur_tag == "itemref" {
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"idref" {
-                                    spine.push(String::from_utf8_lossy(&a.value).into_owned());
+                                if a.key.as_ref() == "idref" {
+                                    spine.push(a.value.into_owned());
                                 }
                             }
                         }
                     }
                     Ok(Event::Empty(e)) => {
-                        let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                        let local = name.rsplit(':').next().unwrap_or(&name).to_ascii_lowercase();
+                        let qname = e.name();
+                        let name = qname.as_ref();
+                        let local = name.rsplit(':').next().unwrap_or(name).to_ascii_lowercase();
                         if local == "item" {
                             parse_opf_item(&e, &mut manifest, &mut cover_href);
                         } else if local == "itemref" {
                             for a in e.attributes().flatten() {
-                                if a.key.as_ref() == b"idref" {
-                                    spine.push(String::from_utf8_lossy(&a.value).into_owned());
+                                if a.key.as_ref() == "idref" {
+                                    spine.push(a.value.into_owned());
                                 }
                             }
                         }
                     }
                     Ok(Event::Text(t)) => {
-                        let txt = t.unescape().map(|c| c.into_owned()).unwrap_or_default();
-                        let val = txt.trim();
+                        cur_text.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0));
+                    }
+                    Ok(Event::CData(c)) => {
+                        cur_text.push_str(c.as_ref());
+                    }
+                    Ok(Event::GeneralRef(r)) => {
+                        cur_text.push_str(&resolve_general_ref(&r));
+                    }
+                    Ok(Event::End(_)) => {
+                        let val = cur_text.trim();
                         if !val.is_empty() {
                             match cur_tag.as_str() {
                                 "title" if out.title.is_empty() => out.title = val.to_owned(),
@@ -392,12 +402,12 @@ fn parse_epub_file(path: &Path) -> Result<ParsedEpub, String> {
                                 _ => {}
                             }
                         }
+                        cur_tag.clear();
+                        cur_text.clear();
                     }
-                    Ok(Event::End(_)) => cur_tag.clear(),
                     Ok(Event::Eof) | Err(_) => break,
                     _ => {}
                 }
-                buf.clear();
             }
         }
     }
@@ -428,7 +438,9 @@ fn parse_epub_file(path: &Path) -> Result<ParsedEpub, String> {
     let mut zip_names: Vec<String> = Vec::with_capacity(archive.len());
     for i in 0..archive.len() {
         if let Ok(f) = archive.by_index(i) {
-            zip_names.push(f.name().to_owned());
+            if let Ok(fname) = f.name() {
+                zip_names.push(fname.into_owned());
+            }
         }
     }
     let find_zip_entry = |target: &str| -> Option<String> {
@@ -529,10 +541,10 @@ fn parse_opf_item(
     let mut media = String::new();
     for a in e.attributes().flatten() {
         match a.key.as_ref() {
-            b"id" => id = String::from_utf8_lossy(&a.value).into_owned(),
-            b"href" => href = String::from_utf8_lossy(&a.value).into_owned(),
-            b"properties" => props = String::from_utf8_lossy(&a.value).into_owned(),
-            b"media-type" => media = String::from_utf8_lossy(&a.value).into_owned(),
+            "id" => id = a.value.into_owned(),
+            "href" => href = a.value.into_owned(),
+            "properties" => props = a.value.into_owned(),
+            "media-type" => media = a.value.into_owned(),
             _ => {}
         }
     }
@@ -1533,7 +1545,10 @@ pub fn load_editor_files(book: &mut Book) -> BTreeMap<String, String> {
                     let mut map = BTreeMap::new();
                     for i in 0..archive.len() {
                         if let Ok(mut entry) = archive.by_index(i) {
-                            let name = entry.name().to_owned();
+                            let Ok(name_ref) = entry.name() else {
+                                continue;
+                            };
+                            let name = name_ref.into_owned();
                             if name.ends_with(".xhtml")
                                 || name.ends_with(".html")
                                 || name.ends_with(".css")
@@ -1602,6 +1617,21 @@ pub fn load_editor_files(book: &mut Book) -> BTreeMap<String, String> {
     map
 }
 
+fn resolve_general_ref(r: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = r.resolve_char_ref() {
+        return ch.to_string();
+    }
+    match r.as_ref() {
+        "amp" => "&".to_owned(),
+        "lt" => "<".to_owned(),
+        "gt" => ">".to_owned(),
+        "quot" => "\"".to_owned(),
+        "apos" => "'".to_owned(),
+        "nbsp" => " ".to_owned(),
+        _ => String::new(),
+    }
+}
+
 /// Validate XHTML/XML files inside E-book Editor (Calibre Check Book).
 pub fn check_editor_files(files: &BTreeMap<String, String>) -> Vec<String> {
     let mut issues = Vec::new();
@@ -1612,9 +1642,8 @@ pub fn check_editor_files(files: &BTreeMap<String, String>) -> Vec<String> {
             || name.ends_with(".ncx")
         {
             let mut reader = Reader::from_str(content);
-            let mut buf = Vec::new();
             loop {
-                match reader.read_event_into(&mut buf) {
+                match reader.read_event() {
                     Ok(Event::Eof) => break,
                     Err(e) => {
                         issues.push(format!(
@@ -1625,7 +1654,6 @@ pub fn check_editor_files(files: &BTreeMap<String, String>) -> Vec<String> {
                     }
                     _ => {}
                 }
-                buf.clear();
             }
         }
     }
@@ -1643,11 +1671,12 @@ pub fn fetch_news_book(feed: &NewsFeed, next_id: i64) -> Book {
     let today = Local::now().format("%Y-%m-%d").to_string();
     let mut chapters = Vec::new();
 
-    if let Ok(resp) = ureq::get(&feed.url)
-        .timeout(std::time::Duration::from_secs(4))
-        .call()
-    {
-        if let Ok(xml) = resp.into_string() {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(4)))
+        .build()
+        .into();
+    if let Ok(mut resp) = agent.get(&feed.url).call() {
+        if let Ok(xml) = resp.body_mut().read_to_string() {
             chapters = parse_rss_items(&xml);
         }
     }
@@ -1708,7 +1737,6 @@ pub fn fetch_news_book(feed: &NewsFeed, next_id: i64) -> Book {
 
 fn parse_rss_items(xml: &str) -> Vec<Chapter> {
     let mut reader = Reader::from_str(xml);
-    let mut buf = Vec::new();
     let mut in_item = false;
     let mut cur_tag = String::new();
     let mut item_title = String::new();
@@ -1717,9 +1745,9 @@ fn parse_rss_items(xml: &str) -> Vec<Chapter> {
     let mut chapters = Vec::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let name = e.name().as_ref().to_ascii_lowercase();
                 if name == "item" || name == "entry" {
                     in_item = true;
                     item_title.clear();
@@ -1730,7 +1758,25 @@ fn parse_rss_items(xml: &str) -> Vec<Chapter> {
                 }
             }
             Ok(Event::Text(t)) if in_item => {
-                let txt = t.unescape().map(|c| c.into_owned()).unwrap_or_default();
+                let txt = t.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                match cur_tag.as_str() {
+                    "title" => item_title.push_str(&txt),
+                    "description" | "summary" | "content" => item_desc.push_str(&txt),
+                    "link" => item_link.push_str(&txt),
+                    _ => {}
+                }
+            }
+            Ok(Event::CData(c)) if in_item => {
+                let txt = c.as_ref();
+                match cur_tag.as_str() {
+                    "title" => item_title.push_str(txt),
+                    "description" | "summary" | "content" => item_desc.push_str(txt),
+                    "link" => item_link.push_str(txt),
+                    _ => {}
+                }
+            }
+            Ok(Event::GeneralRef(r)) if in_item => {
+                let txt = resolve_general_ref(&r);
                 match cur_tag.as_str() {
                     "title" => item_title.push_str(&txt),
                     "description" | "summary" | "content" => item_desc.push_str(&txt),
@@ -1739,7 +1785,7 @@ fn parse_rss_items(xml: &str) -> Vec<Chapter> {
                 }
             }
             Ok(Event::End(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let name = e.name().as_ref().to_ascii_lowercase();
                 if (name == "item" || name == "entry") && in_item {
                     in_item = false;
                     let t = item_title.trim().to_owned();
@@ -1760,7 +1806,6 @@ fn parse_rss_items(xml: &str) -> Vec<Chapter> {
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
     chapters
 }

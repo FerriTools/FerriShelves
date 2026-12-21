@@ -1,5 +1,5 @@
 use crate::ebook::hue_to_studio_pair;
-use crate::icons::{paint_icon, Icon};
+use crate::icons::{paint_animated_icon, Icon};
 use crate::model::{AppPreferences, Book, SortColumn, ViewMode};
 use crate::theme::{ArtCraftPalette, RADIUS};
 use crate::ui::covers::{paint_book_cover, CoverTextureCache};
@@ -373,17 +373,31 @@ fn show_table_view(
                     );
                     rx += author_w;
 
-                    // Rating stars (5 crisp stars)
+                    // Rating stars (5 crisp animated stars)
                     let stars = book.stars();
                     for s in 0..5u8 {
                         let sr = Rect::from_center_size(
                             pos2(rx + 10.0 + s as f32 * 13.0, cy),
-                            vec2(11.5, 11.5),
+                            vec2(12.0, 12.0),
                         );
                         if s < stars {
-                            paint_icon(ui.painter(), sr, Icon::StarFilled, palette.amber);
+                            paint_animated_icon(
+                                ui,
+                                resp.id.with(("row_star", book.id, s)),
+                                sr,
+                                Icon::StarFilled,
+                                palette.amber,
+                                resp.hovered(),
+                            );
                         } else {
-                            paint_icon(ui.painter(), sr, Icon::Star, palette.text_muted);
+                            paint_animated_icon(
+                                ui,
+                                resp.id.with(("row_star", book.id, s)),
+                                sr,
+                                Icon::Star,
+                                palette.text_muted,
+                                false,
+                            );
                         }
                     }
                     rx += rating_w;
@@ -496,7 +510,7 @@ fn header_cell(
     asc: bool,
     actions: &mut LibraryViewActions,
 ) {
-    let resp = ui.interact(rect, ui.id().with(("hdr", label)), Sense::click());
+    let resp = ui.interact(rect, ui.scope_id().with(("hdr", label)), Sense::click());
     let resp = if col.is_some() {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     } else {
@@ -764,7 +778,7 @@ fn show_bookshelf_view(
                         );
 
                         let resp = ui
-                            .interact(spine_rect, ui.id().with(("spine", book.id)), Sense::click())
+                            .interact(spine_rect, ui.scope_id().with(("spine", book.id)), Sense::click())
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
 
                         let (base_rgb, acc_rgb) = hue_to_studio_pair(book.cover_hue);
@@ -1009,40 +1023,31 @@ fn book_context_menu(resp: &egui::Response, book: &Book, actions: &mut LibraryVi
     resp.context_menu(|ui| {
         if ui.button("Read Book (V)").clicked() {
             actions.open_reader = Some(book.id);
-            ui.close_menu();
         }
         if ui.button("Edit Metadata (E)").clicked() {
             actions.open_edit_metadata = Some(book.id);
-            ui.close_menu();
         }
         if ui.button("Convert Book (C)").clicked() {
             actions.open_convert = Some(book.id);
-            ui.close_menu();
         }
         if ui.button("Edit Book / Tweak ePub (T)").clicked() {
             actions.open_editor = Some(book.id);
-            ui.close_menu();
         }
         if ui.button("Edit Table of Contents (K)").clicked() {
             actions.open_toc_editor = Some(book.id);
-            ui.close_menu();
         }
         if ui.button("Polish Book (P)").clicked() {
             actions.polish_book = Some(book.id);
-            ui.close_menu();
         }
         ui.separator();
         if ui.button("Save to Disk (S)").clicked() {
             actions.save_to_disk = Some(book.id);
-            ui.close_menu();
         }
         if ui.button("Send to Device (D)").clicked() {
             actions.send_to_device = Some(book.id);
-            ui.close_menu();
         }
         if ui.button("Open Book Folder (O)").clicked() {
             actions.open_folder = Some(book.id);
-            ui.close_menu();
         }
         ui.separator();
         if ui
@@ -1054,29 +1059,24 @@ fn book_context_menu(resp: &egui::Response, book: &Book, actions: &mut LibraryVi
             .clicked()
         {
             actions.toggle_mark = Some(book.id);
-            ui.close_menu();
         }
         ui.menu_button("Similar Books…", |ui| {
             if let Some(a) = book.authors.first() {
                 if ui.button(format!("By Author: {a}")).clicked() {
                     actions.find_similar = Some(("author".to_owned(), a.clone()));
-                    ui.close_menu();
                 }
             }
             if let Some(s) = &book.series {
                 if ui.button(format!("In Series: {s}")).clicked() {
                     actions.find_similar = Some(("series".to_owned(), s.clone()));
-                    ui.close_menu();
                 }
             }
             if !book.publisher.is_empty() && ui.button(format!("Publisher: {}", book.publisher)).clicked() {
                 actions.find_similar = Some(("publisher".to_owned(), book.publisher.clone()));
-                ui.close_menu();
-            }
+                }
             if let Some(t) = book.tags.first() {
                 if ui.button(format!("With Tag: {t}")).clicked() {
                     actions.find_similar = Some(("tag".to_owned(), t.clone()));
-                    ui.close_menu();
                 }
             }
         });
@@ -1086,7 +1086,6 @@ fn book_context_menu(resp: &egui::Response, book: &Book, actions: &mut LibraryVi
             .clicked()
         {
             actions.delete_book = Some(book.id);
-            ui.close_menu();
         }
     });
 }

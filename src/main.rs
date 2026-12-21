@@ -301,9 +301,23 @@ mod tests {
         let pdf_path = pdf_fmt.path.clone().expect("pdf path");
         assert!(pdf_page_count(&pdf_path) >= 1);
 
-        // 2. Render PDF page 1 natively to RGBA
-        let (w, h, rgba) = render_pdf_page_rgba(&pdf_path, 1, 96).expect("render pdf page");
-        assert!(w > 100 && h > 100 && rgba.len() == w * h * 4);
+        // 2. Render PDF page 1 natively to RGBA when poppler-utils (`pdftoppm`) is installed;
+        //    on runners without poppler-utils (e.g. Windows/macOS CI), verify graceful fallback.
+        match render_pdf_page_rgba(&pdf_path, 1, 96) {
+            Ok((w, h, rgba)) => {
+                assert!(w > 100 && h > 100 && rgba.len() == w * h * 4);
+            }
+            Err(e) => {
+                assert!(
+                    std::process::Command::new("pdftoppm").arg("-v").output().is_err(),
+                    "pdftoppm is installed yet render_pdf_page_rgba failed: {e}"
+                );
+                assert!(
+                    e.contains("PDF renderer unavailable"),
+                    "unexpected PDF renderer fallback error: {e}"
+                );
+            }
+        }
 
         // 3. Import that real PDF fresh & convert PDF -> EPUB
         let mut imported_pdf = import_book_file(&pdf_path, 99, None).expect("import pdf");
@@ -603,5 +617,287 @@ mod tests {
         assert_eq!(reopened.books[0].title, "Dune");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persist_and_reload_preserves_languages_sort_and_leaves_no_temp_sidecars() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrishelves_lang_atomic_{}",
+            uuid::Uuid::new_v4()
+        ));
+        create_calibre_library(&dir).expect("create metadata.db");
+
+        let mut snap = default_starter_library();
+        let mut book = snap.books.remove(0);
+        book.authors = vec!["Dr. Aris Thorne".to_owned()];
+        book.languages = vec!["spa".to_owned(), "eng".to_owned()];
+        book.series = Some("The Meridian".to_owned());
+        persist_book_to_sqlite(&dir, &book).expect("persist book atomically");
+
+        let loaded = open_calibre_library(&dir).expect("reload metadata.db");
+        assert_eq!(loaded.books.len(), 1);
+        assert_eq!(loaded.books[0].languages, vec!["spa", "eng"]);
+
+        let conn = rusqlite::Connection::open(dir.join("metadata.db")).expect("open sqlite");
+        let uv: i64 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert!(uv >= 25, "expected Calibre user_version >= 25, got {uv}");
+        let author_sort: String = conn
+            .query_row(
+                "SELECT sort FROM authors WHERE name = 'Dr. Aris Thorne'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(author_sort, "Thorne, Aris");
+        let series_sort: String = conn
+            .query_row(
+                "SELECT sort FROM series WHERE name = 'The Meridian'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(series_sort, "Meridian, The");
+        drop(conn);
+
+        // Verify no leftover temp or WAL/SHM/journal sidecar files remain
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.contains("ferrishelves-tmp")
+                    && !name.contains("ferrishelves-old")
+                    && !name.ends_with("-wal")
+                    && !name.ends_with("-shm")
+                    && !name.ends_with("-journal"),
+                "unexpected leftover file: {name}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnose_and_safe_repair_corrupted_index_salvages_tables_without_opf_rebuild() {
+        use crate::db::{
+            diagnose_calibre_database, repair_calibre_library, CorruptionKind, LibraryRepairMode,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrishelves_idx_corrupt_{}",
+            uuid::Uuid::new_v4()
+        ));
+        create_calibre_library(&dir).expect("create metadata.db");
+
+        let snap = default_starter_library();
+        let mut b0 = snap.books[0].clone();
+        b0.title = "MARKER_INDEX_CORRUPT_TARGET_001".to_owned();
+        b0.languages = vec!["cat".to_owned(), "spa".to_owned()];
+        let b1 = snap.books[1].clone();
+        let b2 = snap.books[2].clone();
+        crate::db::persist_books_batch_to_sqlite(&dir, &[b0, b1, b2]).expect("persist batch");
+
+        // Add a Calibre virtual_libraries preference and a dedicated secondary index
+        let db_path = dir.join("metadata.db");
+        let (page_size, rootpage) = {
+            let conn = rusqlite::Connection::open(&db_path).expect("open db");
+            conn.execute(
+                "INSERT INTO preferences (key, val) VALUES ('virtual_libraries', ?1)",
+                [r#"{"Favorites":"rating:>=4"}"#],
+            )
+            .unwrap();
+            conn.execute_batch("CREATE INDEX idx_books_title_test ON books(title);")
+                .unwrap();
+            let ps: i64 = conn
+                .query_row("PRAGMA page_size;", [], |r| r.get(0))
+                .unwrap();
+            let rp: i64 = conn
+                .query_row(
+                    "SELECT rootpage FROM sqlite_master WHERE type='index' AND name='idx_books_title_test'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (ps as usize, rp as usize)
+        };
+
+        // Deterministically flip 1 byte of the marker inside ONLY the index page
+        let mut bytes = std::fs::read(&db_path).expect("read db bytes");
+        let start = (rootpage - 1) * page_size;
+        let end = (start + page_size).min(bytes.len());
+        let needle = b"MARKER_INDEX_CORRUPT_TARGET_001";
+        let rel_pos = bytes[start..end]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("marker inside index page");
+        bytes[start + rel_pos] = b'X';
+        std::fs::write(&db_path, &bytes).expect("write corrupted index");
+
+        // Diagnose should detect the corruption while confirming the books table is still readable
+        let diag = diagnose_calibre_database(&dir);
+        assert!(!diag.integrity_ok, "expected integrity_check to detect corrupted index");
+        assert!(
+            matches!(
+                diag.corruption_kind,
+                CorruptionKind::IndexOrCollationOnly | CorruptionKind::BTreeOrTableCorruption
+            ),
+            "unexpected corruption kind: {:?}",
+            diag.corruption_kind
+        );
+        let books_tbl = diag
+            .table_counts
+            .iter()
+            .find(|(t, _)| t == "books")
+            .expect("books table count present");
+        assert_eq!(books_tbl.1.as_ref().copied().ok(), Some(3));
+
+        // SafeRepairOrRebuild should fix via fast SQLite repair WITHOUT scanning OPFs
+        let rep = repair_calibre_library(&dir, LibraryRepairMode::SafeRepairOrRebuild)
+            .expect("safe repair corrupted index");
+        assert_eq!(rep.integrity_after, "ok");
+        assert_eq!(rep.books_recovered, 3);
+        assert_eq!(
+            rep.opf_files_used, 0,
+            "expected fast SQLite repair without OPF rebuild"
+        );
+        assert!(rep.backup_path.as_ref().is_some_and(|p| p.exists()));
+
+        let recovered_b0 = rep
+            .snapshot
+            .books
+            .iter()
+            .find(|b| b.title == "MARKER_INDEX_CORRUPT_TARGET_001")
+            .expect("marker book recovered");
+        assert_eq!(recovered_b0.languages, vec!["cat", "spa"]);
+        assert!(
+            rep.snapshot
+                .virtual_libraries
+                .iter()
+                .any(|vl| vl.name == "Favorites"),
+            "virtual_libraries preference should be preserved"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_opf_rebuild_preserves_ids_uuids_cover_flag_and_supports_cancel() {
+        use crate::db::{
+            repair_calibre_library_with_progress, LibraryRepairMode, RepairProgress,
+        };
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrishelves_parallel_opf_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Create 20 book folders with metadata.opf (including calibre id & uuid).
+        // Half have cover.jpg and half do NOT.
+        let mut expected_pairs = Vec::new();
+        for i in 1..=20_i64 {
+            let calibre_id = 100 + i;
+            let book_uuid = format!("00000000-0000-4000-8000-{calibre_id:012}");
+            let bdir = dir.join(format!("Author {i}")).join(format!("Book {i} ({calibre_id})"));
+            std::fs::create_dir_all(&bdir).unwrap();
+            std::fs::write(bdir.join(format!("Book_{i}.epub")), b"dummy").unwrap();
+            if i % 2 == 0 {
+                std::fs::write(bdir.join("cover.jpg"), b"fakejpg").unwrap();
+            }
+            let opf = format!(
+                r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:opf="http://www.idpf.org/2007/opf">
+    <dc:identifier opf:scheme="calibre">{calibre_id}</dc:identifier>
+    <dc:identifier opf:scheme="uuid">{book_uuid}</dc:identifier>
+    <dc:title>Book {i}</dc:title>
+    <dc:creator>Author {i}</dc:creator>
+    <dc:language>spa</dc:language>
+  </metadata>
+</package>"#
+            );
+            std::fs::write(bdir.join("metadata.opf"), opf).unwrap();
+            expected_pairs.push((calibre_id, book_uuid, i % 2 == 0));
+        }
+
+        // 1. Run parallel FullRebuildFromOpf with progress reporting
+        let progress_events: Arc<Mutex<Vec<RepairProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&progress_events);
+        let on_progress = move |p: RepairProgress| {
+            events_cb.lock().unwrap().push(p);
+        };
+
+        let rep = repair_calibre_library_with_progress(
+            &dir,
+            LibraryRepairMode::FullRebuildFromOpf,
+            None,
+            Some(&on_progress),
+        )
+        .expect("parallel OPF rebuild");
+
+        assert_eq!(rep.integrity_after, "ok");
+        assert_eq!(rep.books_recovered, 20);
+        assert_eq!(rep.opf_files_used, 20);
+        assert!(
+            !progress_events.lock().unwrap().is_empty(),
+            "expected live progress callbacks during rebuild"
+        );
+
+        for (cid, uuid, expect_cover) in expected_pairs {
+            let b = rep
+                .snapshot
+                .books
+                .iter()
+                .find(|x| x.id == cid)
+                .expect("preserved calibre id");
+            assert_eq!(b.uuid, uuid);
+            assert_eq!(b.languages, vec!["spa"]);
+            assert_eq!(b.has_cover, expect_cover);
+        }
+
+        // 2. Verify pre-set cancel token aborts cleanly without damaging existing metadata.db
+        let cancel = Arc::new(AtomicBool::new(true));
+        let err = repair_calibre_library_with_progress(
+            &dir,
+            LibraryRepairMode::FullRebuildFromOpf,
+            Some(&cancel),
+            None,
+        )
+        .err()
+        .expect("expected cancellation error");
+        assert!(
+            err.to_ascii_lowercase().contains("cancelled"),
+            "unexpected cancel error: {err}"
+        );
+
+        let still_ok = open_calibre_library(&dir).expect("existing DB untouched after cancel");
+        assert_eq!(still_ok.books.len(), 20);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_animateicons_compile_and_evaluate_cleanly() {
+        use crate::icons::{compiled_icon, Icon};
+
+        let mut strokes = Vec::new();
+        for &icon in Icon::ALL {
+            let compiled = compiled_icon(icon.to_animateicon())
+                .unwrap_or_else(|| panic!("animateicon failed to compile for {icon:?}"));
+            strokes.clear();
+            compiled.evaluate_into(false, 0.0, 1.0, &mut strokes);
+            assert!(
+                !strokes.is_empty(),
+                "expected non-empty resting strokes for {icon:?}"
+            );
+            strokes.clear();
+            compiled.evaluate_into(true, compiled.total_duration * 0.5, 1.0, &mut strokes);
+            assert!(
+                !strokes.is_empty(),
+                "expected non-empty animated strokes for {icon:?}"
+            );
+        }
     }
 }

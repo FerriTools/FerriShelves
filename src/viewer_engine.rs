@@ -477,7 +477,10 @@ pub fn list_cbz_pages(path: &Path) -> Vec<String> {
             if entry.is_dir() {
                 continue;
             }
-            let name = entry.name().to_owned();
+            let Ok(name_ref) = entry.name() else {
+                continue;
+            };
+            let name = name_ref.into_owned();
             let lower = name.to_ascii_lowercase();
             if !lower.contains("__macosx")
                 && (lower.ends_with(".jpg")
@@ -544,19 +547,31 @@ pub fn extract_docx_chapters(path: &Path, title: &str) -> Vec<Chapter> {
     }
 
     let mut reader = Reader::from_str(&xml);
-    let mut buf = Vec::new();
     let mut paragraphs = Vec::new();
     let mut cur_para = String::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Text(t)) => {
-                if let Ok(txt) = t.unescape() {
-                    cur_para.push_str(&txt);
+                cur_para.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0));
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if let Ok(Some(ch)) = r.resolve_char_ref() {
+                    cur_para.push(ch);
+                } else {
+                    match r.as_ref() {
+                        "amp" => cur_para.push('&'),
+                        "lt" => cur_para.push('<'),
+                        "gt" => cur_para.push('>'),
+                        "quot" => cur_para.push('"'),
+                        "apos" => cur_para.push('\''),
+                        "nbsp" => cur_para.push(' '),
+                        _ => {}
+                    }
                 }
             }
             Ok(Event::End(e)) => {
-                if e.name().as_ref().ends_with(b":p") || e.name().as_ref() == b"p" {
+                if e.name().as_ref().ends_with(":p") || e.name().as_ref() == "p" {
                     let clean = sanitize_xml_text(&cur_para).trim().to_owned();
                     if !clean.is_empty() {
                         paragraphs.push(clean);
@@ -567,7 +582,6 @@ pub fn extract_docx_chapters(path: &Path, title: &str) -> Vec<Chapter> {
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
 
     if paragraphs.is_empty() {
@@ -596,19 +610,31 @@ pub fn extract_odt_chapters(path: &Path, title: &str) -> Vec<Chapter> {
         return Vec::new();
     }
     let mut reader = Reader::from_str(&xml);
-    let mut buf = Vec::new();
     let mut paragraphs = Vec::new();
     let mut cur = String::new();
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Text(t)) => {
-                if let Ok(txt) = t.unescape() {
-                    cur.push_str(&txt);
+                cur.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0));
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if let Ok(Some(ch)) = r.resolve_char_ref() {
+                    cur.push(ch);
+                } else {
+                    match r.as_ref() {
+                        "amp" => cur.push('&'),
+                        "lt" => cur.push('<'),
+                        "gt" => cur.push('>'),
+                        "quot" => cur.push('"'),
+                        "apos" => cur.push('\''),
+                        "nbsp" => cur.push(' '),
+                        _ => {}
+                    }
                 }
             }
             Ok(Event::End(e)) => {
                 let n = e.name();
-                if n.as_ref().ends_with(b":p") || n.as_ref().ends_with(b":h") {
+                if n.as_ref().ends_with(":p") || n.as_ref().ends_with(":h") {
                     let clean = sanitize_xml_text(&cur).trim().to_owned();
                     if !clean.is_empty() {
                         paragraphs.push(clean);
@@ -619,7 +645,6 @@ pub fn extract_odt_chapters(path: &Path, title: &str) -> Vec<Chapter> {
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
     if paragraphs.is_empty() {
         return Vec::new();
@@ -637,16 +662,15 @@ pub fn extract_fb2_chapters(path: &Path, title: &str) -> Vec<Chapter> {
         return Vec::new();
     };
     let mut reader = Reader::from_str(&xml);
-    let mut buf = Vec::new();
     let mut chapters = Vec::new();
     let mut in_title = false;
     let mut cur_title = String::new();
     let mut cur_body = String::new();
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let n = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let n = e.name().as_ref().to_ascii_lowercase();
                 if n == "section" && !cur_body.trim().is_empty() {
                     chapters.push(Chapter {
                         title: if cur_title.trim().is_empty() {
@@ -664,7 +688,7 @@ pub fn extract_fb2_chapters(path: &Path, title: &str) -> Vec<Chapter> {
                 }
             }
             Ok(Event::End(e)) => {
-                let n = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let n = e.name().as_ref().to_ascii_lowercase();
                 if n == "title" {
                     in_title = false;
                 } else if n == "p" {
@@ -672,19 +696,37 @@ pub fn extract_fb2_chapters(path: &Path, title: &str) -> Vec<Chapter> {
                 }
             }
             Ok(Event::Text(t)) => {
-                if let Ok(txt) = t.unescape() {
-                    if in_title {
-                        cur_title.push_str(&txt);
-                        cur_title.push(' ');
-                    } else {
-                        cur_body.push_str(&txt);
+                let txt = t.xml_content(quick_xml::XmlVersion::Implicit1_0);
+                if in_title {
+                    cur_title.push_str(&txt);
+                    cur_title.push(' ');
+                } else {
+                    cur_body.push_str(&txt);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                let ch = if let Ok(Some(c)) = r.resolve_char_ref() {
+                    c.to_string()
+                } else {
+                    match r.as_ref() {
+                        "amp" => "&".to_owned(),
+                        "lt" => "<".to_owned(),
+                        "gt" => ">".to_owned(),
+                        "quot" => "\"".to_owned(),
+                        "apos" => "'".to_owned(),
+                        "nbsp" => " ".to_owned(),
+                        _ => String::new(),
                     }
+                };
+                if in_title {
+                    cur_title.push_str(&ch);
+                } else {
+                    cur_body.push_str(&ch);
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
     if !cur_body.trim().is_empty() {
         chapters.push(Chapter {

@@ -9,15 +9,16 @@ pub mod tag_browser;
 
 use crate::db::{
     check_library_integrity, create_calibre_library, default_starter_library,
-    delete_book_from_sqlite, open_calibre_library, persist_book_to_sqlite,
-    persist_books_batch_to_sqlite, repair_calibre_library, scan_library_directory_for_orphans,
+    delete_books_batch_from_sqlite, open_calibre_library, persist_books_batch_to_sqlite,
+    repair_calibre_library_with_progress, scan_library_directory_for_orphans_with_progress,
     strip_html_quick, LibraryRepairMode, LibraryRepairReport, LibraryRescanReport, LibrarySnapshot,
+    RepairProgress,
 };
 use crate::ebook::{
     convert_book, ensure_book_chapters_for_format, import_book_file, load_editor_files,
     polish_book, resolve_book_format_paths,
 };
-use crate::icons::{paint_icon, studio_tool_button, Icon};
+use crate::icons::{paint_animated_icon, studio_tool_button, Icon};
 use crate::model::{
     Annotation, AppPreferences, BackgroundJob, Book, CategoryNote, Chapter, CoverTemplate,
     CustomColumn, NewsFeed, SavedSearch, SortColumn, TrashEntry, TriFilter, ViewMode,
@@ -41,7 +42,24 @@ use chrono::Local;
 use egui::{pos2, vec2, Color32, Context, FontId, Key, RichText, Sense, Stroke, ViewportCommand};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+
+enum RepairEvent {
+    Progress(RepairProgress),
+    Done(Result<LibraryRepairReport, String>),
+}
+
+enum RescanEvent {
+    Progress(RepairProgress),
+    Done(Result<LibraryRescanReport, String>),
+}
+
+enum DbWriteOp {
+    Persist(PathBuf, Vec<Book>, String),
+    Delete(PathBuf, Vec<i64>, String),
+}
 
 struct ConversionJobResult {
     book_id: i64,
@@ -102,9 +120,14 @@ pub struct FerriShelvesApp {
     toast_msg: String,
     active_conversion_label: Option<String>,
     conversion_rx: Option<Receiver<ConversionJobResult>>,
-    rescan_rx: Option<Receiver<LibraryRescanReport>>,
-    repair_rx: Option<Receiver<Result<LibraryRepairReport, String>>>,
-    db_persist_rx: Option<Receiver<Result<usize, String>>>,
+    rescan_rx: Option<Receiver<RescanEvent>>,
+    rescan_cancel: Option<Arc<AtomicBool>>,
+    repair_rx: Option<Receiver<RepairEvent>>,
+    repair_cancel: Option<Arc<AtomicBool>>,
+    integrity_rx: Option<Receiver<Vec<String>>>,
+    db_write_tx: Sender<DbWriteOp>,
+    db_write_res_rx: Receiver<Result<String, String>>,
+    pending_db_writes: usize,
     library_load_rx: Option<Receiver<(PathBuf, Result<LibrarySnapshot, String>)>>,
     library_load_error: Option<(PathBuf, String)>,
     book_open_rx: Option<Receiver<BookOpenJobResult>>,
@@ -115,6 +138,7 @@ pub struct FerriShelvesApp {
     screenshot_frames: u32,
     screenshot_requested: bool,
     screenshot_saved: bool,
+    screenshot_result: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<egui::ColorImage>>>>,
 }
 
 impl FerriShelvesApp {
@@ -148,6 +172,24 @@ impl FerriShelvesApp {
         };
 
         let port = prefs.server_port;
+        let (db_write_tx, db_write_rx) = mpsc::channel::<DbWriteOp>();
+        let (db_write_res_tx, db_write_res_rx) = mpsc::channel::<Result<String, String>>();
+        let db_wake = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            while let Ok(op) = db_write_rx.recv() {
+                let res = match op {
+                    DbWriteOp::Persist(dir, books, label) => {
+                        persist_books_batch_to_sqlite(&dir, &books).map(|()| label)
+                    }
+                    DbWriteOp::Delete(dir, ids, label) => {
+                        delete_books_batch_from_sqlite(&dir, &ids).map(|()| label)
+                    }
+                };
+                let _ = db_write_res_tx.send(res);
+                db_wake.request_repaint();
+            }
+        });
+
         let mut app = Self {
             library_name: snap.name,
             library_path: snap.path,
@@ -186,8 +228,13 @@ impl FerriShelvesApp {
             active_conversion_label: None,
             conversion_rx: None,
             rescan_rx: None,
+            rescan_cancel: None,
             repair_rx: None,
-            db_persist_rx: None,
+            repair_cancel: None,
+            integrity_rx: None,
+            db_write_tx,
+            db_write_res_rx,
+            pending_db_writes: 0,
             library_load_rx: None,
             library_load_error: None,
             book_open_rx: None,
@@ -196,6 +243,7 @@ impl FerriShelvesApp {
             screenshot_frames: 0,
             screenshot_requested: false,
             screenshot_saved: false,
+            screenshot_result: std::sync::Arc::new(std::sync::Mutex::new(None)),
         };
         if app.library_path.is_some() {
             app.record_recent_library();
@@ -299,16 +347,41 @@ impl FerriShelvesApp {
         }
     }
 
+    fn enqueue_db_persist(&mut self, books: Vec<Book>, label: impl Into<String>) {
+        let Some(dir) = self.library_path.clone() else {
+            return;
+        };
+        if books.is_empty() {
+            return;
+        }
+        self.pending_db_writes += 1;
+        let _ = self.db_write_tx.send(DbWriteOp::Persist(dir, books, label.into()));
+        self.egui_ctx.request_repaint();
+    }
+
+    fn enqueue_db_delete(&mut self, ids: Vec<i64>, label: impl Into<String>) {
+        let Some(dir) = self.library_path.clone() else {
+            return;
+        };
+        if ids.is_empty() {
+            return;
+        }
+        self.pending_db_writes += 1;
+        let _ = self.db_write_tx.send(DbWriteOp::Delete(dir, ids, label.into()));
+        self.egui_ctx.request_repaint();
+    }
+
     fn import_paths(&mut self, paths: &[PathBuf]) {
         let mut added = 0usize;
         let mut last_id = None;
+        let mut to_persist: Vec<Book> = Vec::new();
         for p in paths {
             let next_id = self.next_book_id();
             match import_book_file(p, next_id, self.library_path.as_deref()) {
                 Ok(book) => {
                     let bid = book.id;
-                    if let Some(dir) = &self.library_path {
-                        let _ = persist_book_to_sqlite(dir, &book);
+                    if self.library_path.is_some() {
+                        to_persist.push(book.clone());
                     }
                     self.books.insert(0, book);
                     last_id = Some(bid);
@@ -320,6 +393,12 @@ impl FerriShelvesApp {
             }
         }
         if added > 0 {
+            if !to_persist.is_empty() {
+                self.enqueue_db_persist(
+                    to_persist,
+                    format!("Saved {added} imported book(s) to metadata.db."),
+                );
+            }
             if let Some(id) = last_id {
                 self.select_single(id);
             }
@@ -423,7 +502,8 @@ impl FerriShelvesApp {
             || self.conversion_rx.is_some()
             || self.rescan_rx.is_some()
             || self.repair_rx.is_some()
-            || self.db_persist_rx.is_some()
+            || self.integrity_rx.is_some()
+            || self.pending_db_writes > 0
     }
 
     fn open_convert_dialog_for(&mut self, book_id: i64) {
@@ -457,12 +537,11 @@ impl FerriShelvesApp {
 
         let now = Local::now().format("%Y-%m-%d %H:%M").to_string();
         let mut removed = 0usize;
+        let mut deleted_ids: Vec<i64> = Vec::new();
         let mut kept = Vec::with_capacity(self.books.len());
         for b in self.books.drain(..) {
             if targets.contains(&b.id) {
-                if let Some(dir) = &self.library_path {
-                    let _ = delete_book_from_sqlite(dir, b.id);
-                }
+                deleted_ids.push(b.id);
                 self.trash.push(TrashEntry {
                     book: b,
                     deleted_at: now.clone(),
@@ -473,6 +552,12 @@ impl FerriShelvesApp {
             }
         }
         self.books = kept;
+        if !deleted_ids.is_empty() && self.library_path.is_some() {
+            self.enqueue_db_delete(
+                deleted_ids,
+                format!("Removed {removed} book(s) from metadata.db."),
+            );
+        }
         self.selected_ids.clear();
         self.primary_selected = self.books.first().map(|b| b.id);
         if let Some(id) = self.primary_selected {
@@ -545,6 +630,7 @@ impl FerriShelvesApp {
                 Ok((fmt, chapters)) => {
                     let sz = Book::format_size_human(fmt.size_bytes);
                     let fname = fmt.filename.clone();
+                    let mut converted_book: Option<Book> = None;
                     if let Some(book) = self.books.iter_mut().find(|b| b.id == msg.book_id) {
                         if !chapters.is_empty() {
                             book.chapters = chapters;
@@ -558,9 +644,15 @@ impl FerriShelvesApp {
                         } else {
                             book.formats.push(fmt);
                         }
-                        if let Some(dir) = &self.library_path {
-                            let _ = persist_book_to_sqlite(dir, book);
+                        if self.library_path.is_some() {
+                            converted_book = Some(book.clone());
                         }
+                    }
+                    if let Some(b) = converted_book {
+                        self.enqueue_db_persist(
+                            vec![b],
+                            format!("Saved converted {} format to metadata.db.", msg.target_format),
+                        );
                     }
                     self.server.update_snapshot(&self.books);
                     self.notify(format!(
@@ -594,11 +686,16 @@ impl FerriShelvesApp {
 
         let existing_snapshot = self.books.clone();
         let next_id = self.next_book_id();
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<RescanEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+
         self.dialog.active = ActiveDialog::RescanLibrary;
         self.dialog.rescan_in_progress = true;
+        self.dialog.rescan_progress = None;
         self.dialog.rescan_report = None;
         self.rescan_rx = Some(rx);
+        self.rescan_cancel = Some(cancel);
         self.active_conversion_label = Some(format!(
             "Scanning {} for unindexed books…",
             dir.file_name()
@@ -610,8 +707,21 @@ impl FerriShelvesApp {
         let wake = self.egui_ctx.clone();
         self.egui_ctx.request_repaint();
         std::thread::spawn(move || {
-            let report = scan_library_directory_for_orphans(&dir, &existing_snapshot, next_id);
-            let _ = tx.send(report);
+            let tx_prog = tx.clone();
+            let wake_prog = wake.clone();
+            let on_prog = move |p: RepairProgress| {
+                let _ = tx_prog.send(RescanEvent::Progress(p));
+                wake_prog.request_repaint();
+            };
+            let res = scan_library_directory_for_orphans_with_progress(
+                &dir,
+                &existing_snapshot,
+                next_id,
+                false,
+                Some(&cancel_worker),
+                Some(&on_prog),
+            );
+            let _ = tx.send(RescanEvent::Done(res));
             wake.request_repaint();
         });
     }
@@ -619,29 +729,52 @@ impl FerriShelvesApp {
     fn poll_background_rescan(&mut self, ctx: &Context) {
         let mut done = None;
         if let Some(rx) = &self.rescan_rx {
-            if let Ok(rep) = rx.try_recv() {
-                done = Some(rep);
-            } else {
-                ctx.request_repaint();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    RescanEvent::Progress(p) => {
+                        self.active_conversion_label = Some(format!(
+                            "{}: {}",
+                            p.phase, p.detail
+                        ));
+                        self.dialog.rescan_progress = Some(p);
+                    }
+                    RescanEvent::Done(res) => {
+                        done = Some(res);
+                        break;
+                    }
+                }
+            }
+            if done.is_none() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
             }
         }
-        if let Some(rep) = done {
+        if let Some(res) = done {
             self.rescan_rx = None;
+            self.rescan_cancel = None;
             self.dialog.rescan_in_progress = false;
+            self.dialog.rescan_progress = None;
             if self.conversion_rx.is_none()
-                && self.db_persist_rx.is_none()
+                && self.pending_db_writes == 0
                 && self.library_load_rx.is_none()
                 && self.repair_rx.is_none()
+                && self.integrity_rx.is_none()
             {
                 self.active_conversion_label = None;
             }
-            let n_books = rep.orphan_books.len();
-            let n_extras = rep.extra_formats.len();
-            let dirs = rep.scanned_dirs;
-            self.dialog.rescan_report = Some(rep);
-            self.notify(format!(
-                "Scan complete ({dirs} folders): {n_books} unindexed book(s), {n_extras} extra format(s)."
-            ));
+            match res {
+                Ok(rep) => {
+                    let n_books = rep.orphan_books.len();
+                    let n_extras = rep.extra_formats.len();
+                    let dirs = rep.scanned_dirs;
+                    self.dialog.rescan_report = Some(rep);
+                    self.notify(format!(
+                        "Scan complete ({dirs} folders): {n_books} unindexed book(s), {n_extras} extra format(s)."
+                    ));
+                }
+                Err(e) => {
+                    self.notify(format!("Rescan stopped: {e}"));
+                }
+            }
         }
     }
 
@@ -704,21 +837,12 @@ impl FerriShelvesApp {
         self.record_recent_library();
         self.dialog.active = ActiveDialog::None;
 
-        if let Some(dir) = self.library_path.clone() {
-            if !to_persist.is_empty() {
-                let count = to_persist.len();
-                let (tx, rx) = mpsc::channel();
-                self.db_persist_rx = Some(rx);
-                self.active_conversion_label =
-                    Some(format!("Saving {count} books to metadata.db…"));
-                let wake = self.egui_ctx.clone();
-                self.egui_ctx.request_repaint();
-                std::thread::spawn(move || {
-                    let res = persist_books_batch_to_sqlite(&dir, &to_persist).map(|()| count);
-                    let _ = tx.send(res);
-                    wake.request_repaint();
-                });
-            }
+        if self.library_path.is_some() && !to_persist.is_empty() {
+            let count = to_persist.len();
+            self.enqueue_db_persist(
+                to_persist,
+                format!("Saved {count} book(s) to metadata.db in 1 atomic batch."),
+            );
         }
 
         let summary = format!(
@@ -729,23 +853,68 @@ impl FerriShelvesApp {
     }
 
     fn poll_background_db_persist(&mut self, ctx: &Context) {
-        let mut done = None;
-        if let Some(rx) = &self.db_persist_rx {
-            if let Ok(res) = rx.try_recv() {
-                done = Some(res);
-            } else {
-                ctx.request_repaint();
+        while let Ok(res) = self.db_write_res_rx.try_recv() {
+            self.pending_db_writes = self.pending_db_writes.saturating_sub(1);
+            match res {
+                Ok(msg) => {
+                    self.notify(msg);
+                }
+                Err(e) => {
+                    self.notify(format!("Database save warning: {e}"));
+                    self.log_job("Database Write", "Failed", e);
+                }
             }
         }
-        if let Some(res) = done {
-            self.db_persist_rx = None;
-            if self.conversion_rx.is_none() {
+        if self.pending_db_writes > 0 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+    }
+
+    fn start_integrity_check(&mut self) {
+        if self.integrity_rx.is_some() {
+            return;
+        }
+        let dir_opt = self.library_path.clone();
+        let books_snapshot = self.books.clone();
+        let (tx, rx) = mpsc::channel();
+        self.integrity_rx = Some(rx);
+        self.dialog.integrity_in_progress = true;
+        self.dialog.active = ActiveDialog::LibraryMaintenance;
+        self.dialog.maintenance_report = vec![
+            "Analyzing metadata.db locally (read-only, safe for OneDrive/rclone)…".to_owned(),
+        ];
+        self.active_conversion_label = Some("Checking SQLite library integrity…".to_owned());
+        let wake = self.egui_ctx.clone();
+        self.egui_ctx.request_repaint();
+        std::thread::spawn(move || {
+            let lines = check_library_integrity(dir_opt.as_deref(), &books_snapshot);
+            let _ = tx.send(lines);
+            wake.request_repaint();
+        });
+    }
+
+    fn poll_background_integrity(&mut self, ctx: &Context) {
+        let mut done = None;
+        if let Some(rx) = &self.integrity_rx {
+            if let Ok(lines) = rx.try_recv() {
+                done = Some(lines);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
+        }
+        if let Some(lines) = done {
+            self.integrity_rx = None;
+            self.dialog.integrity_in_progress = false;
+            if self.conversion_rx.is_none()
+                && self.pending_db_writes == 0
+                && self.library_load_rx.is_none()
+                && self.repair_rx.is_none()
+                && self.rescan_rx.is_none()
+            {
                 self.active_conversion_label = None;
             }
-            match res {
-                Ok(n) => self.notify(format!("Saved {n} book(s) to metadata.db in 1 batch.")),
-                Err(e) => self.notify(format!("Database save warning: {e}")),
-            }
+            self.dialog.maintenance_report = lines;
+            ctx.request_repaint();
         }
     }
 
@@ -776,12 +945,20 @@ impl FerriShelvesApp {
             return;
         };
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<RepairEvent>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+
         self.repair_rx = Some(rx);
+        self.repair_cancel = Some(cancel);
         self.library_load_error = None;
         self.dialog.active = ActiveDialog::LibraryMaintenance;
         self.dialog.repair_in_progress = true;
-        self.dialog.maintenance_report = vec![format!("Target folder: {}", dir.display())];
+        self.dialog.repair_progress = None;
+        self.dialog.maintenance_report = vec![
+            format!("Target folder: {}", dir.display()),
+            "Staging metadata.db locally for safe, atomic repair…".to_owned(),
+        ];
         self.active_conversion_label = Some(format!(
             "Repairing SQLite library ({})…",
             dir.file_name()
@@ -793,8 +970,19 @@ impl FerriShelvesApp {
         self.egui_ctx.request_repaint();
 
         std::thread::spawn(move || {
-            let res = repair_calibre_library(&dir, mode);
-            let _ = tx.send(res);
+            let tx_prog = tx.clone();
+            let wake_prog = wake.clone();
+            let on_prog = move |p: RepairProgress| {
+                let _ = tx_prog.send(RepairEvent::Progress(p));
+                wake_prog.request_repaint();
+            };
+            let res = repair_calibre_library_with_progress(
+                &dir,
+                mode,
+                Some(&cancel_worker),
+                Some(&on_prog),
+            );
+            let _ = tx.send(RepairEvent::Done(res));
             wake.request_repaint();
         });
     }
@@ -802,18 +990,35 @@ impl FerriShelvesApp {
     fn poll_background_repair(&mut self, ctx: &Context) {
         let mut done = None;
         if let Some(rx) = &self.repair_rx {
-            if let Ok(res) = rx.try_recv() {
-                done = Some(res);
-            } else {
-                ctx.request_repaint();
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    RepairEvent::Progress(p) => {
+                        self.active_conversion_label = Some(format!(
+                            "{}: {}",
+                            p.phase, p.detail
+                        ));
+                        self.dialog.repair_progress = Some(p);
+                    }
+                    RepairEvent::Done(res) => {
+                        done = Some(res);
+                        break;
+                    }
+                }
+            }
+            if done.is_none() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
             }
         }
         if let Some(res) = done {
             self.repair_rx = None;
+            self.repair_cancel = None;
             self.dialog.repair_in_progress = false;
+            self.dialog.repair_progress = None;
             if self.conversion_rx.is_none()
-                && self.db_persist_rx.is_none()
+                && self.pending_db_writes == 0
                 && self.library_load_rx.is_none()
+                && self.rescan_rx.is_none()
+                && self.integrity_rx.is_none()
             {
                 self.active_conversion_label = None;
             }
@@ -822,20 +1027,43 @@ impl FerriShelvesApp {
                     let backup_line = rep
                         .backup_path
                         .as_ref()
-                        .map(|p| format!("Safety backup saved: {}", p.display()))
-                        .unwrap_or_else(|| "Safety backup: none (no previous metadata.db)".to_owned());
+                        .map(|p| format!("Library backup:   {}", p.display()))
+                        .unwrap_or_else(|| "Library backup:   none (no previous metadata.db)".to_owned());
+                    let local_backup_line = rep
+                        .local_backup_path
+                        .as_ref()
+                        .map(|p| format!("Local SSD backup: {}", p.display()));
                     let mut lines = vec![
-                        "✓ SQLite library repair completed successfully!".to_owned(),
-                        format!("Folder: {}", rep.root_dir.display()),
-                        backup_line,
-                        format!("Integrity before: {}", rep.integrity_before),
-                        format!("Integrity after:  {}", rep.integrity_after),
-                        format!("Strategy used:    {}", rep.strategy_used),
                         format!(
-                            "Books recovered:  {} (metadata.opf files read: {})",
-                            rep.books_recovered, rep.opf_files_used
+                            "✓ SQLite library repair completed in {:.2}s!",
+                            rep.elapsed_ms as f64 / 1000.0
                         ),
+                        format!("Folder:           {}", rep.root_dir.display()),
+                        backup_line,
                     ];
+                    if let Some(lb) = local_backup_line {
+                        lines.push(lb);
+                    }
+                    lines.push(format!("Integrity before: {}", rep.integrity_before));
+                    lines.push(format!("Integrity after:  {}", rep.integrity_after));
+                    lines.push(format!("Strategy used:    {}", rep.strategy_used));
+                    lines.push(format!(
+                        "Books recovered:  {} (metadata.opf files read: {})",
+                        rep.books_recovered, rep.opf_files_used
+                    ));
+                    if !rep.warnings.is_empty() {
+                        lines.push(String::new());
+                        lines.push("Warnings:".to_owned());
+                        for w in &rep.warnings {
+                            lines.push(format!("  ⚠ {w}"));
+                        }
+                    }
+                    if let Some(diag) = &rep.diagnostics_before {
+                        lines.push(String::new());
+                        lines.push("Diagnostics before repair:".to_owned());
+                        lines.extend(diag.to_report_lines());
+                    }
+
                     let snap = rep.snapshot;
                     self.library_load_error = None;
                     self.library_name = snap.name;
@@ -844,6 +1072,7 @@ impl FerriShelvesApp {
                     self.custom_columns = snap.custom_columns;
                     self.virtual_libraries = snap.virtual_libraries;
                     self.saved_searches = snap.saved_searches;
+                    self.annotations = snap.annotations;
                     self.active_vl = None;
                     self.tag_filters.clear();
                     self.selected_ids.clear();
@@ -856,11 +1085,14 @@ impl FerriShelvesApp {
                     self.bump_library_revision();
                     self.server.update_snapshot(&self.books);
                     self.record_recent_library();
-                    lines.push("Library reloaded automatically into workspace.".to_owned());
+                    lines.push(String::new());
+                    lines.push("✓ Library reloaded automatically into workspace.".to_owned());
                     self.dialog.maintenance_report = lines;
                     let summary = format!(
-                        "SQLite repaired: {} book(s) recovered (integrity: {}).",
-                        rep.books_recovered, rep.integrity_after
+                        "SQLite repaired in {:.1}s: {} book(s) recovered (integrity: {}).",
+                        rep.elapsed_ms as f64 / 1000.0,
+                        rep.books_recovered,
+                        rep.integrity_after
                     );
                     self.notify(summary.clone());
                     self.log_job("Repair SQLite Library", "Completed", summary);
@@ -868,10 +1100,10 @@ impl FerriShelvesApp {
                 }
                 Err(e) => {
                     self.dialog.maintenance_report = vec![
-                        "✗ SQLite library repair failed:".to_owned(),
+                        "✗ SQLite library repair stopped:".to_owned(),
                         e.clone(),
                     ];
-                    self.notify(format!("Repair failed: {e}"));
+                    self.notify(format!("Repair stopped: {e}"));
                     self.log_job("Repair SQLite Library", "Failed", e);
                     ctx.request_repaint();
                 }
@@ -890,7 +1122,12 @@ impl FerriShelvesApp {
         }
         if let Some((attempted_dir, res)) = done {
             self.library_load_rx = None;
-            if self.conversion_rx.is_none() && self.db_persist_rx.is_none() {
+            if self.conversion_rx.is_none()
+                && self.pending_db_writes == 0
+                && self.repair_rx.is_none()
+                && self.rescan_rx.is_none()
+                && self.integrity_rx.is_none()
+            {
                 self.active_conversion_label = None;
             }
             match res {
@@ -907,6 +1144,7 @@ impl FerriShelvesApp {
                     self.custom_columns = snap.custom_columns;
                     self.virtual_libraries = snap.virtual_libraries;
                     self.saved_searches = snap.saved_searches;
+                    self.annotations = snap.annotations;
                     self.active_vl = None;
                     self.tag_filters.clear();
                     self.selected_ids.clear();
@@ -954,7 +1192,7 @@ impl FerriShelvesApp {
         }
 
         // Do not trigger shortcuts while typing in text inputs or inside modals
-        if ctx.wants_keyboard_input() || self.dialog.active != ActiveDialog::None {
+        if ctx.egui_wants_keyboard_input() || self.dialog.active != ActiveDialog::None {
             return;
         }
 
@@ -1158,16 +1396,12 @@ impl FerriShelvesApp {
         ctx.request_repaint();
         self.screenshot_frames += 1;
 
-        // Check for incoming Screenshot event
-        let captured = ctx.input(|i| {
-            i.raw.events.iter().find_map(|ev| {
-                if let egui::Event::Screenshot { image, .. } = ev {
-                    Some(image.clone())
-                } else {
-                    None
-                }
-            })
-        });
+        // Check for incoming Screenshot callback result
+        let captured = self
+            .screenshot_result
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
 
         if let Some(img) = captured {
             if !self.screenshot_saved {
@@ -1198,9 +1432,19 @@ impl FerriShelvesApp {
 
         if self.screenshot_frames == 120 && !self.screenshot_requested {
             self.screenshot_requested = true;
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+            let slot = std::sync::Arc::clone(&self.screenshot_result);
+            ctx.request_screenshot(move |img| {
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(img);
+                }
+            });
         } else if self.screenshot_frames == 220 && !self.screenshot_saved {
-            ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+            let slot = std::sync::Arc::clone(&self.screenshot_result);
+            ctx.request_screenshot(move |img| {
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(img);
+                }
+            });
         } else if self.screenshot_frames >= 360 {
             eprintln!("Screenshot timeout reached; closing cleanly.");
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1209,13 +1453,15 @@ impl FerriShelvesApp {
 }
 
 impl eframe::App for FerriShelvesApp {
-    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
         let palette = apply_artcraft_theme(ctx, self.prefs.dark_mode);
         handle_frameless_window_resize(ctx, &palette);
         self.cover_cache.begin_frame(ctx);
         self.poll_background_conversion(ctx);
         self.poll_background_rescan(ctx);
         self.poll_background_repair(ctx);
+        self.poll_background_integrity(ctx);
         self.poll_background_db_persist(ctx);
         self.poll_background_library_load(ctx);
         self.poll_background_book_open(ctx);
@@ -1229,7 +1475,7 @@ impl eframe::App for FerriShelvesApp {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_path_buf())
                 .collect()
         });
         if !dropped.is_empty() {
@@ -1242,13 +1488,13 @@ impl eframe::App for FerriShelvesApp {
         }
 
         // 1. TOP UNIFIED SLICE/SOLIDCRAFT HEADER BAR + LIBRARY TOOLBAR
-        egui::TopBottomPanel::top("artcraft_top_chrome")
+        egui::Panel::top("artcraft_top_chrome")
             .frame(
                 egui::Frame::NONE
                     .fill(palette.bg_panel)
                     .stroke(Stroke::new(1.0_f32, palette.border_hairline)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 self.show_menu_bar(ctx, ui, &palette);
                 if self.workspace == WorkspaceMode::Library {
                     self.show_toolbar(ui, &palette);
@@ -1264,15 +1510,15 @@ impl eframe::App for FerriShelvesApp {
         };
         let visible_count = visible_indices.len();
 
-        egui::TopBottomPanel::bottom("artcraft_status_bar")
-            .exact_height(26.0)
+        egui::Panel::bottom("artcraft_status_bar")
+            .exact_size(26.0)
             .frame(
                 egui::Frame::NONE
                     .fill(palette.bg_recessed)
                     .stroke(Stroke::new(1.0_f32, palette.border_hairline))
                     .inner_margin(egui::Margin::symmetric(10, 3)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     // Emerald native engine pill (matching SliceCraft bottom-left badge)
                     egui::Frame::NONE
@@ -1301,10 +1547,16 @@ impl eframe::App for FerriShelvesApp {
                             );
                         });
                     ui.add_space(6.0);
+                    let db_sync_label = if self.pending_db_writes > 0 {
+                        Some(format!("Syncing changes to metadata.db ({})…", self.pending_db_writes))
+                    } else {
+                        None
+                    };
                     if let Some(busy_lbl) = self
                         .busy_banner
                         .as_deref()
                         .or(self.active_conversion_label.as_deref())
+                        .or(db_sync_label.as_deref())
                     {
                         ui.spinner();
                         ui.label(
@@ -1389,7 +1641,7 @@ impl eframe::App for FerriShelvesApp {
         match self.workspace {
             WorkspaceMode::Start => {
                 let st = show_start_screen(
-                    ctx,
+                    ui,
                     &palette,
                     &self.library_name,
                     self.has_opened_workspace,
@@ -1464,9 +1716,7 @@ impl eframe::App for FerriShelvesApp {
                     self.start_library_rescan(None);
                 }
                 if st.open_maintenance {
-                    self.dialog.maintenance_report =
-                        check_library_integrity(self.library_path.as_deref(), &self.books);
-                    self.dialog.active = ActiveDialog::LibraryMaintenance;
+                    self.start_integrity_check();
                 }
                 if st.open_server {
                     self.dialog.active = ActiveDialog::ContentServer;
@@ -1490,18 +1740,18 @@ impl eframe::App for FerriShelvesApp {
             WorkspaceMode::Library => {
                 // Left Panel: Tag Browser + Virtual Libraries + Saved Searches
                 if self.prefs.show_tag_browser {
-                    egui::SidePanel::left("artcraft_tag_browser")
+                    egui::Panel::left("artcraft_tag_browser")
                         .resizable(true)
-                        .default_width(214.0)
-                        .min_width(180.0)
-                        .max_width(340.0)
+                        .default_size(214.0)
+                        .min_size(180.0)
+                        .max_size(340.0)
                         .frame(
                             egui::Frame::NONE
                                 .fill(palette.bg_panel)
                                 .stroke(Stroke::new(1.0_f32, palette.border_hairline))
                                 .inner_margin(egui::Margin::same(8)),
                         )
-                        .show(ctx, |ui| {
+                        .show(ui, |ui| {
                             let tb = show_tag_browser(
                                 ui,
                                 &palette,
@@ -1564,18 +1814,18 @@ impl eframe::App for FerriShelvesApp {
 
                 // Right Panel: Book Details & Inspector
                 if self.prefs.show_book_details {
-                    egui::SidePanel::right("artcraft_book_details")
+                    egui::Panel::right("artcraft_book_details")
                         .resizable(true)
-                        .default_width(268.0)
-                        .min_width(230.0)
-                        .max_width(420.0)
+                        .default_size(268.0)
+                        .min_size(230.0)
+                        .max_size(420.0)
                         .frame(
                             egui::Frame::NONE
                                 .fill(palette.bg_panel)
                                 .stroke(Stroke::new(1.0_f32, palette.border_hairline))
                                 .inner_margin(egui::Margin::same(10)),
                         )
-                        .show(ctx, |ui| {
+                        .show(ui, |ui| {
                             let sel_book = self
                                 .primary_selected
                                 .and_then(|id| self.books.iter().find(|b| b.id == id));
@@ -1610,11 +1860,18 @@ impl eframe::App for FerriShelvesApp {
                                 self.dialog.active = ActiveDialog::SaveToDisk;
                             }
                             if let Some((id, stars)) = bd.set_stars {
+                                let mut to_save = None;
                                 if let Some(b) = self.books.iter_mut().find(|x| x.id == id) {
                                     b.set_stars(stars);
-                                    if let Some(dir) = &self.library_path {
-                                        let _ = persist_book_to_sqlite(dir, b);
+                                    if self.library_path.is_some() {
+                                        to_save = Some(b.clone());
                                     }
+                                }
+                                if let Some(book) = to_save {
+                                    self.enqueue_db_persist(
+                                        vec![book],
+                                        "Saved rating update to metadata.db.",
+                                    );
                                 }
                             }
                             if let Some(id) = bd.toggle_mark {
@@ -1662,7 +1919,7 @@ impl eframe::App for FerriShelvesApp {
                 // Center Panel: Library Views
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(palette.bg_canvas))
-                    .show(ctx, |ui| {
+                    .show(ui, |ui| {
                         let visible_refs: Vec<&Book> =
                             visible_indices.iter().map(|&i| &self.books[i]).collect();
 
@@ -1751,6 +2008,7 @@ impl eframe::App for FerriShelvesApp {
                     if let Some(book) = self.books.iter().find(|b| b.id == rs.book_id) {
                         cmd = show_reader_panels(
                             ctx,
+                            ui,
                             &palette,
                             rs,
                             book,
@@ -1779,7 +2037,7 @@ impl eframe::App for FerriShelvesApp {
             WorkspaceMode::Editor => {
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(palette.bg_canvas))
-                    .show(ctx, |ui| {
+                    .show(ui, |ui| {
                         let mut cmd = EditorCommand::None;
                         if let Some(es) = &mut self.editor_state {
                             if let Some(book) = self.books.iter_mut().find(|b| b.id == es.book_id) {
@@ -1865,11 +2123,8 @@ impl eframe::App for FerriShelvesApp {
             }
             DialogOutcome::CreateLibrary(dir) => self.create_library_at(dir),
             DialogOutcome::PersistBook(bid) => {
-                if let (Some(dir), Some(book)) = (
-                    &self.library_path,
-                    self.books.iter().find(|b| b.id == bid),
-                ) {
-                    let _ = persist_book_to_sqlite(dir, book);
+                if let Some(book) = self.books.iter().find(|b| b.id == bid).cloned() {
+                    self.enqueue_db_persist(vec![book], "Saved metadata changes to metadata.db.");
                 }
                 self.bump_library_revision();
                 self.server.update_snapshot(&self.books);
@@ -1879,8 +2134,11 @@ impl eframe::App for FerriShelvesApp {
                 if idx < self.trash.len() {
                     let entry = self.trash.remove(idx);
                     let bid = entry.book.id;
-                    if let Some(dir) = &self.library_path {
-                        let _ = persist_book_to_sqlite(dir, &entry.book);
+                    if self.library_path.is_some() {
+                        self.enqueue_db_persist(
+                            vec![entry.book.clone()],
+                            "Restored book to metadata.db.",
+                        );
                     }
                     self.books.insert(0, entry.book);
                     self.select_single(bid);
@@ -1891,8 +2149,11 @@ impl eframe::App for FerriShelvesApp {
             DialogOutcome::AddCatalogBook(book) => {
                 let bid = book.id;
                 let title = book.title.clone();
-                if let Some(dir) = &self.library_path {
-                    let _ = persist_book_to_sqlite(dir, &book);
+                if self.library_path.is_some() {
+                    self.enqueue_db_persist(
+                        vec![book.clone()],
+                        format!("Saved '{title}' to metadata.db."),
+                    );
                 }
                 self.books.insert(0, book);
                 self.select_single(bid);
@@ -1906,8 +2167,23 @@ impl eframe::App for FerriShelvesApp {
             DialogOutcome::CommitRescanImport => {
                 self.commit_rescan_import();
             }
+            DialogOutcome::CancelRescan => {
+                if let Some(c) = &self.rescan_cancel {
+                    c.store(true, Ordering::Relaxed);
+                }
+                self.notify("Cancelling library folder rescan…");
+            }
             DialogOutcome::StartRepair(dir_opt, mode) => {
                 self.start_library_repair(dir_opt, mode);
+            }
+            DialogOutcome::CancelRepair => {
+                if let Some(c) = &self.repair_cancel {
+                    c.store(true, Ordering::Relaxed);
+                }
+                self.notify("Cancelling SQLite repair…");
+            }
+            DialogOutcome::RunIntegrityCheck => {
+                self.start_integrity_check();
             }
         }
 
@@ -1974,7 +2250,7 @@ impl FerriShelvesApp {
                             .color(palette.text_primary),
                     );
                     ui.label(
-                        RichText::new("1.0.0")
+                        RichText::new(env!("CARGO_PKG_VERSION"))
                             .font(FontId::monospace(10.5))
                             .color(palette.text_muted),
                     );
@@ -2203,12 +2479,14 @@ impl FerriShelvesApp {
                         } else {
                             palette.text_secondary
                         };
-                        let cc = close_r.center();
-                        let s = Stroke::new(1.3_f32, close_fg);
-                        ui.painter()
-                            .line_segment([pos2(cc.x - 4.0, cc.y - 4.0), pos2(cc.x + 4.0, cc.y + 4.0)], s);
-                        ui.painter()
-                            .line_segment([pos2(cc.x + 4.0, cc.y - 4.0), pos2(cc.x - 4.0, cc.y + 4.0)], s);
+                        paint_animated_icon(
+                            ui,
+                            close_resp.id.with("win_close_ic"),
+                            egui::Rect::from_center_size(close_r.center(), vec2(12.0, 12.0)),
+                            Icon::Close,
+                            close_fg,
+                            close_resp.hovered(),
+                        );
                         if close_resp.on_hover_text("Close").clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Close);
                         }
@@ -2226,31 +2504,18 @@ impl FerriShelvesApp {
                         } else {
                             palette.text_secondary
                         };
-                        let mc = max_r.center();
-                        let ms = Stroke::new(1.2_f32, max_fg);
-                        if is_maximized {
-                            ui.painter().rect_stroke(
-                                egui::Rect::from_center_size(pos2(mc.x - 1.0, mc.y + 1.0), vec2(7.0, 7.0)),
-                                1.0,
-                                ms,
-                                egui::StrokeKind::Middle,
-                            );
-                            ui.painter().line_segment(
-                                [pos2(mc.x - 2.0, mc.y - 4.5), pos2(mc.x + 4.5, mc.y - 4.5)],
-                                ms,
-                            );
-                            ui.painter().line_segment(
-                                [pos2(mc.x + 4.5, mc.y - 4.5), pos2(mc.x + 4.5, mc.y + 2.0)],
-                                ms,
-                            );
-                        } else {
-                            ui.painter().rect_stroke(
-                                egui::Rect::from_center_size(mc, vec2(8.5, 8.5)),
-                                1.0,
-                                ms,
-                                egui::StrokeKind::Middle,
-                            );
-                        }
+                        paint_animated_icon(
+                            ui,
+                            max_resp.id.with(if is_maximized { "win_restore_ic" } else { "win_max_ic" }),
+                            egui::Rect::from_center_size(max_r.center(), vec2(11.5, 11.5)),
+                            if is_maximized {
+                                Icon::Restore
+                            } else {
+                                Icon::Maximize
+                            },
+                            max_fg,
+                            max_resp.hovered(),
+                        );
                         if max_resp
                             .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
                             .clicked()
@@ -2271,10 +2536,13 @@ impl FerriShelvesApp {
                         } else {
                             palette.text_secondary
                         };
-                        let nc = min_r.center();
-                        ui.painter().line_segment(
-                            [pos2(nc.x - 4.5, nc.y + 2.0), pos2(nc.x + 4.5, nc.y + 2.0)],
-                            Stroke::new(1.3_f32, min_fg),
+                        paint_animated_icon(
+                            ui,
+                            min_resp.id.with("win_min_ic"),
+                            egui::Rect::from_center_size(min_r.center(), vec2(11.5, 11.5)),
+                            Icon::Minimize,
+                            min_fg,
+                            min_resp.hovered(),
                         );
                         if min_resp.on_hover_text("Minimize").clicked() {
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
@@ -2310,14 +2578,20 @@ impl FerriShelvesApp {
                             Stroke::new(1.0_f32, palette.border_hairline),
                             egui::StrokeKind::Inside,
                         );
-                        paint_icon(
-                            ui.painter(),
+                        paint_animated_icon(
+                            ui,
+                            theme_resp.id.with(("theme_ic", self.prefs.dark_mode)),
                             egui::Rect::from_center_size(
                                 pos2(theme_r.left() + 13.0, theme_r.center().y),
-                                vec2(12.0, 12.0),
+                                vec2(13.0, 13.0),
                             ),
                             theme_ic,
-                            palette.text_secondary,
+                            if theme_resp.hovered() {
+                                palette.text_primary
+                            } else {
+                                palette.text_secondary
+                            },
+                            theme_resp.hovered(),
                         );
                         ui.painter().text(
                             pos2(theme_r.left() + 24.0, theme_r.center().y),
@@ -2363,53 +2637,39 @@ impl FerriShelvesApp {
                                 ui.menu_button("Library", |ui| {
                                     if ui.button("Start Screen & Recent Libraries").clicked() {
                                         self.workspace = WorkspaceMode::Start;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Open Library Folder… (Ctrl+O)").clicked() {
                                         self.open_library_picker();
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("New Library… (Ctrl+N)").clicked() {
                                         self.create_library_picker();
-                                        ui.close_menu();
-                                    }
+                                        }
                                     ui.separator();
                                     if ui.button("Add Books… (A)").clicked() {
                                         self.add_books_dialog();
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Choose / Create Library…").clicked() {
                                         self.dialog.active = ActiveDialog::ChooseLibrary;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui
                                         .button("Rescan Library Folder… (Ctrl+Shift+R)")
                                         .clicked()
                                     {
                                         self.start_library_rescan(None);
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Library Maintenance / Repair SQLite…").clicked() {
-                                        self.dialog.maintenance_report = check_library_integrity(
-                                            self.library_path.as_deref(),
-                                            &self.books,
-                                        );
-                                        self.dialog.active = ActiveDialog::LibraryMaintenance;
-                                        ui.close_menu();
-                                    }
+                                        self.start_integrity_check();
+                                        }
                                     if ui.button("Custom Columns…").clicked() {
                                         self.dialog.active = ActiveDialog::CustomColumns;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Restore Deleted Books (Trash)…").clicked() {
                                         self.dialog.active = ActiveDialog::TrashRestore;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     ui.separator();
                                     if ui.button("Create Catalog (CSV/BibTeX/HTML)…").clicked() {
                                         self.dialog.active = ActiveDialog::CreateCatalog;
-                                        ui.close_menu();
-                                    }
+                                        }
                                 });
                                 ui.menu_button("Edit", |ui| {
                                     if ui.button("Edit Metadata (E)").clicked() {
@@ -2420,80 +2680,64 @@ impl FerriShelvesApp {
                                                 self.dialog.open_edit_metadata(&b);
                                             }
                                         }
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Bulk Edit Selected Books").clicked() {
                                         self.dialog.active = ActiveDialog::BulkEditMetadata;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Edit Book / Tweak ePub (T)").clicked() {
                                         if let Some(id) = self.primary_selected {
                                             self.open_editor_for(id, EditorTab::Code);
                                         }
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Edit Table of Contents (K)").clicked() {
                                         if let Some(id) = self.primary_selected {
                                             self.open_editor_for(id, EditorTab::Toc);
                                         }
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Polish Book & Embed Metadata (P)").clicked() {
                                         if let Some(id) = self.primary_selected {
                                             self.dialog.active = ActiveDialog::PolishBook(id);
                                         }
-                                        ui.close_menu();
-                                    }
+                                        }
                                     ui.separator();
                                     if ui.button("Tag & Author Mapper…").clicked() {
                                         self.dialog.active = ActiveDialog::TagAuthorMapper;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Preferences (Ctrl+P)").clicked() {
                                         self.dialog.active = ActiveDialog::Preferences;
-                                        ui.close_menu();
-                                    }
+                                        }
                                 });
                                 ui.menu_button("Tools", |ui| {
                                     if ui.button("Full-Text Search (Ctrl+/)").clicked() {
                                         self.dialog.active = ActiveDialog::FullTextSearch;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Browse Annotations (B)").clicked() {
                                         self.dialog.active = ActiveDialog::BrowseAnnotations;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Browse Category Notes (Ctrl+Shift+N)").clicked()
                                     {
                                         self.dialog.active = ActiveDialog::BrowseNotes;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Virtual Libraries & Saved Searches").clicked() {
                                         self.dialog.active = ActiveDialog::VirtualLibraries;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Template Tester").clicked() {
                                         self.dialog.active = ActiveDialog::TemplateTester;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     ui.separator();
                                     if ui.button("Fetch News / RSS (F)").clicked() {
                                         self.dialog.active = ActiveDialog::FetchNews;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Get Books Catalog (G)").clicked() {
                                         self.dialog.active = ActiveDialog::GetBooks;
-                                        ui.close_menu();
-                                    }
+                                        }
                                     if ui.button("Connect / Share (Content Server)").clicked() {
                                         self.dialog.active = ActiveDialog::ContentServer;
-                                        ui.close_menu();
-                                    }
+                                        }
                                 });
                                 ui.separator();
                                 if ui.button("Background Jobs Log").clicked() {
                                     self.dialog.active = ActiveDialog::JobsLog;
-                                    ui.close_menu();
                                 }
                             },
                         );
@@ -2949,14 +3193,24 @@ impl FerriShelvesApp {
                     // Main Calibre Search Box
                     let right_controls_w = 276.0;
                     let search_w = (ui.available_width() - right_controls_w).max(160.0);
-                    let (sr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                    paint_icon(ui.painter(), sr, Icon::Search, palette.text_muted);
-
-                    ui.add_sized(
+                    let (sr, s_ic_resp) = ui.allocate_exact_size(vec2(14.5, 14.5), Sense::hover());
+                    let search_edit_resp = ui.add_sized(
                         vec2(search_w, 23.0),
                         egui::TextEdit::singleline(&mut self.search_query)
                             .hint_text("Search library… (e.g. author:Soler rating:>=4 format:epub tag:Rust -marked:false)")
                             .font(FontId::proportional(12.0)),
+                    );
+                    paint_animated_icon(
+                        ui,
+                        s_ic_resp.id.with("search_ic"),
+                        sr,
+                        Icon::Search,
+                        if search_edit_resp.has_focus() || s_ic_resp.hovered() {
+                            palette.accent
+                        } else {
+                            palette.text_muted
+                        },
+                        s_ic_resp.hovered() || search_edit_resp.has_focus(),
                     );
 
                     if !self.search_query.is_empty() && ui.small_button("×").clicked() {
@@ -3045,11 +3299,11 @@ fn handle_frameless_window_resize(ctx: &Context, palette: &ArtCraftPalette) {
         return;
     }
 
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     // Crisp 1px outer hairline border separating the frameless studio window from the desktop
     ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::new("artcraft_frameless_border"),
+        egui::Id::unique("artcraft_frameless_border"),
     ))
     .rect_stroke(
         screen,

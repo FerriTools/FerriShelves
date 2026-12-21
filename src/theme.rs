@@ -186,7 +186,6 @@ pub fn apply_artcraft_theme(ctx: &Context, dark: bool) -> ArtCraftPalette {
     } else {
         Color32::from_rgb(240, 242, 246)
     };
-    visuals.code_bg_color = p.bg_recessed;
     visuals.hyperlink_color = p.accent;
     visuals.warn_fg_color = p.amber;
     visuals.error_fg_color = p.coral;
@@ -227,13 +226,12 @@ pub fn apply_artcraft_theme(ctx: &Context, dark: bool) -> ArtCraftPalette {
     visuals.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     visuals.widgets.open.corner_radius = RADIUS;
 
-    visuals.striped = false;
     visuals.slider_trailing_fill = true;
     visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
 
     let mut style = Style {
         visuals,
-        ..(*ctx.style()).clone()
+        ..(*ctx.global_style()).clone()
     };
 
     style.spacing.item_spacing = egui::vec2(6.0, 4.5);
@@ -254,6 +252,6 @@ pub fn apply_artcraft_theme(ctx: &Context, dark: bool) -> ArtCraftPalette {
     ]
     .into();
 
-    ctx.set_style(style);
+    ctx.set_global_style(style);
     p
 }

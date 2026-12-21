@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v0.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -38,7 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Linux build and packaging tools
         run: |
@@ -51,6 +51,7 @@ jobs:
             libgl1-mesa-dev \
             libegl1-mesa-dev \
             libasound2-dev \
+            cmake \
             poppler-utils \
             dpkg-dev \
             rpm \
@@ -165,7 +166,7 @@ jobs:
           cp "${RPM_ROOT}"/RPMS/x86_64/*.rpm release-artifacts/
 
       - name: Upload Linux artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: linux-artifacts
           path: release-artifacts/*
@@ -178,10 +179,10 @@ jobs:
       image: archlinux:latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Download Linux binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: linux-artifacts
           path: downloaded
@@ -205,7 +206,7 @@ jobs:
           cp /home/builder/pkg/*.pkg.tar.zst arch-artifacts/
 
       - name: Upload Arch Linux artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: arch-artifacts
           path: arch-artifacts/*
@@ -216,7 +217,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -237,7 +238,7 @@ jobs:
             -DestinationPath "release-artifacts/ferrishelves-${env:TAG}-windows-x86_64.zip" -Force
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: windows-artifacts
           path: release-artifacts/*
@@ -258,7 +259,7 @@ jobs:
             target: x86_64-apple-darwin
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -312,7 +313,7 @@ jobs:
             "release-artifacts/ferrishelves-${TAG}-macos-${ARCH}.dmg"
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch }}-artifacts
           path: release-artifacts/*
@@ -323,7 +324,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: all-artifacts
           merge-multiple: true

@@ -320,6 +320,7 @@ pub enum ReaderCommand {
 /// continuous multi-page visual PDF scrolling, and native CBZ comic viewing.
 pub fn show_reader_panels(
     ctx: &Context,
+    ui: &mut Ui,
     palette: &ArtCraftPalette,
     state: &mut ReaderState,
     book: &Book,
@@ -336,7 +337,7 @@ pub fn show_reader_panels(
     state.chapter_idx = state.chapter_idx.min(ch_count - 1);
 
     // Keyboard page/chapter navigation when not typing in an input
-    if !ctx.wants_keyboard_input() {
+    if !ctx.egui_wants_keyboard_input() {
         let prev_k = ctx.input(|i| i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::PageUp));
         let next_k = ctx.input(|i| i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::PageDown));
         match state.mode {
@@ -426,14 +427,14 @@ pub fn show_reader_panels(
     };
 
     // 1. TOP READER TOOLBAR PANEL
-    egui::TopBottomPanel::top("reader_top_toolbar")
+    egui::Panel::top("reader_top_toolbar")
         .frame(
             egui::Frame::NONE
                 .fill(palette.bg_elevated)
                 .stroke(Stroke::new(1.0_f32, palette.border_strong))
                 .inner_margin(egui::Margin::symmetric(10, 6)),
         )
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             ui.horizontal(|ui| {
                 if studio_tool_button(
                     ui,
@@ -782,18 +783,18 @@ pub fn show_reader_panels(
 
     // 2. LEFT RESIZABLE SIDEBAR (TABLE OF CONTENTS / PAGES + BOOKMARKS)
     if state.show_toc {
-        egui::SidePanel::left("reader_toc_sidebar")
+        egui::Panel::left("reader_toc_sidebar")
             .resizable(true)
-            .default_width(250.0)
-            .min_width(190.0)
-            .max_width(400.0)
+            .default_size(250.0)
+            .min_size(190.0)
+            .max_size(400.0)
             .frame(
                 egui::Frame::NONE
                     .fill(palette.bg_panel)
                     .stroke(Stroke::new(1.0_f32, palette.border_hairline))
                     .inner_margin(egui::Margin::same(10)),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let avail_h = ui.available_height();
                 let toc_h = (avail_h * 0.64).max(160.0);
 
@@ -815,7 +816,7 @@ pub fn show_reader_panels(
                                     if ui
                                         .add_sized(
                                             vec2(ui.available_width(), 20.0),
-                                            egui::SelectableLabel::new(
+                                            egui::Button::selectable(
                                                 sel,
                                                 RichText::new(format!("Page {:03}", p + 1))
                                                     .font(FontId::monospace(11.0))
@@ -858,7 +859,7 @@ pub fn show_reader_panels(
                                     if ui
                                         .add_sized(
                                             vec2(ui.available_width(), 20.0),
-                                            egui::SelectableLabel::new(
+                                            egui::Button::selectable(
                                                 sel,
                                                 RichText::new(format!("{:03} · {short}", i + 1))
                                                     .font(FontId::monospace(10.5))
@@ -981,7 +982,7 @@ pub fn show_reader_panels(
                 })
                 .stroke(Stroke::new(1.0_f32, page_border)),
         )
-        .show(ctx, |ui| match state.mode {
+        .show(ui, |ui| match state.mode {
             NativeDocMode::VisualPdf => {
                 show_visual_pdf_canvas(ctx, ui, palette, state, book.id, &mut cmd);
             }
@@ -1311,7 +1312,7 @@ fn show_visual_pdf_canvas(
                             .corner_radius(RADIUS);
                         page_frame.show(ui, |ui| {
                             if let Some(tex) = state.page_textures.get(&key) {
-                                let raw = tex.size_vec2();
+                                let raw = tex.resolution_vec2();
                                 let disp = compute_fit_size(
                                     raw,
                                     slot_w,
@@ -1440,14 +1441,14 @@ fn show_visual_comic_canvas(
                                 if let Some(tex2) = key2.and_then(|k| state.page_textures.get(&k)) {
                                     let half_w = view_w * 0.49;
                                     let d1 = compute_fit_size(
-                                        tex1.size_vec2(),
+                                        tex1.resolution_vec2(),
                                         half_w,
                                         view_h,
                                         state.fit_mode,
                                         state.zoom,
                                     );
                                     let d2 = compute_fit_size(
-                                        tex2.size_vec2(),
+                                        tex2.resolution_vec2(),
                                         half_w,
                                         view_h,
                                         state.fit_mode,
@@ -1464,7 +1465,7 @@ fn show_visual_comic_canvas(
                                     });
                                 } else {
                                     let disp = compute_fit_size(
-                                        tex1.size_vec2(),
+                                        tex1.resolution_vec2(),
                                         view_w,
                                         view_h,
                                         state.fit_mode,
@@ -1500,7 +1501,7 @@ fn show_visual_comic_canvas(
                         ui.vertical_centered(|ui| {
                             if let Some(tex) = state.page_textures.get(&key) {
                                 let disp = compute_fit_size(
-                                    tex.size_vec2(),
+                                    tex.resolution_vec2(),
                                     slot_w,
                                     slot_h,
                                     PageFitMode::FitPage,

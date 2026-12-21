@@ -8,7 +8,289 @@ use quick_xml::Reader;
 use rusqlite::functions::{Aggregate, Context as SqlContext, FunctionFlags};
 use rusqlite::{params, Connection};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+/// Process-wide write lock so concurrent background DB operations never race on
+/// staging, atomic replacement, or remote FUSE/OneDrive writes.
+static DB_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
+const SQLITE_MIN_VALID_SIZE: u64 = 4096;
+const CALIBRE_USER_VERSION: i64 = 25;
+const SCAN_WORKER_THREADS: usize = 6;
+
+/// RAII temporary directory guard that cleans up staging artifacts on drop.
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Result<Self, String> {
+        let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create local staging directory: {e}"))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn has_valid_sqlite_header(path: &Path) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    f.read_exact(&mut header).is_ok() && &header == SQLITE_HEADER_MAGIC
+}
+
+/// Copy `metadata.db` (and any non-empty `-wal` / `-journal` sidecar, never `-shm`)
+/// sequentially into a local temp staging directory so SQLite never locks or does random
+/// 4KB I/O directly on a remote FUSE/rclone/OneDrive mount.
+fn stage_db_to_local(dir: &Path) -> Result<(TempDirGuard, PathBuf, Vec<String>), String> {
+    let orig_db = dir.join("metadata.db");
+    if !orig_db.exists() {
+        return Err(format!(
+            "No metadata.db found inside {}. Pick a Calibre library folder or create a new one there.",
+            dir.display()
+        ));
+    }
+
+    let guard = TempDirGuard::new("ferrishelves_stage")?;
+    let staged_db = guard.path().join("metadata.db");
+    std::fs::copy(&orig_db, &staged_db)
+        .map_err(|e| format!("Failed to stage metadata.db locally: {e}"))?;
+
+    let mut sidecars_found = Vec::new();
+    for sidecar in ["metadata.db-wal", "metadata.db-shm", "metadata.db-journal"] {
+        let src = dir.join(sidecar);
+        if let Ok(meta) = std::fs::metadata(&src) {
+            if meta.is_file() {
+                sidecars_found.push(format!("{sidecar} ({} bytes)", meta.len()));
+                // Never copy -shm (SQLite regenerates it cleanly on the local filesystem).
+                if sidecar != "metadata.db-shm" && meta.len() > 0 {
+                    let dst = guard.path().join(sidecar);
+                    let _ = std::fs::copy(&src, &dst);
+                }
+            }
+        }
+    }
+
+    Ok((guard, staged_db, sidecars_found))
+}
+
+fn open_immutable_sqlite(path: &Path) -> rusqlite::Result<Connection> {
+    let uri = format!(
+        "file:{}?mode=ro&immutable=1",
+        path.to_string_lossy()
+            .replace('?', "%3F")
+            .replace('#', "%23")
+    );
+    let conn = Connection::open_with_flags(
+        uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+    register_calibre_sqlite_functions(&conn);
+    Ok(conn)
+}
+
+/// Open a locally-staged `metadata.db` safely for reading.
+/// If a non-empty `-wal` or `-journal` sidecar was staged alongside it, first try to replay
+/// it locally in RW mode; if that fails (e.g. stale/garbage sidecar), remove staged sidecars
+/// and fall back to opening the main DB file immutably.
+fn open_staged_sqlite_readonly(staged_db: &Path) -> Result<Connection, String> {
+    let parent = staged_db.parent().unwrap_or_else(|| Path::new("."));
+    let wal_path = parent.join("metadata.db-wal");
+    let shm_path = parent.join("metadata.db-shm");
+    let journal_path = parent.join("metadata.db-journal");
+
+    let has_wal = std::fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+    let has_journal = std::fs::metadata(&journal_path).is_ok_and(|m| m.len() > 0);
+
+    if has_wal || has_journal {
+        if let Ok(conn) = Connection::open(staged_db) {
+            let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
+            register_calibre_sqlite_functions(&conn);
+            let _ = conn.execute_batch("PRAGMA journal_mode = DELETE;");
+            let probe = conn.query_row::<Option<String>, _, _>(
+                "SELECT name FROM sqlite_master LIMIT 1",
+                [],
+                |r| r.get(0),
+            );
+            if probe.is_ok() {
+                return Ok(conn);
+            }
+        }
+        // Stale or corrupt WAL/journal sidecar — drop staged copies and fall back to immutable RO.
+        let _ = std::fs::remove_file(&wal_path);
+        let _ = std::fs::remove_file(&shm_path);
+        let _ = std::fs::remove_file(&journal_path);
+    }
+
+    open_immutable_sqlite(staged_db).map_err(|e| format!("Failed to open staged metadata.db: {e}"))
+}
+
+fn stream_copy_and_sync(src: &Path, dst: &Path) -> Result<u64, String> {
+    let mut reader =
+        std::fs::File::open(src).map_err(|e| format!("Could not open source DB: {e}"))?;
+    let mut writer =
+        std::fs::File::create(dst).map_err(|e| format!("Could not create target DB file: {e}"))?;
+    let copied = std::io::copy(&mut reader, &mut writer)
+        .map_err(|e| format!("Failed streaming DB bytes: {e}"))?;
+    writer
+        .flush()
+        .map_err(|e| format!("Failed flushing target DB file: {e}"))?;
+    writer
+        .sync_all()
+        .map_err(|e| format!("Failed syncing target DB file: {e}"))?;
+    drop(writer);
+    Ok(copied)
+}
+
+/// Atomically and verifiably replace `target_dir/metadata.db` with a clean local SQLite file.
+/// Streams sequentially into a temp file on the destination, verifies size, cleans stale
+/// sidecars, renames atomically (with safe swap/direct fallback for restrictive FUSE mounts),
+/// and verifies both final file size and SQLite magic header.
+fn atomic_replace_db(local_clean_db: &Path, target_dir: &Path) -> Result<u64, String> {
+    let meta = std::fs::metadata(local_clean_db)
+        .map_err(|e| format!("Clean staged database missing: {e}"))?;
+    let expected_len = meta.len();
+    if expected_len < SQLITE_MIN_VALID_SIZE {
+        return Err(format!(
+            "Clean staged database is unexpectedly small ({expected_len} bytes); aborting replace."
+        ));
+    }
+    if !has_valid_sqlite_header(local_clean_db) {
+        return Err("Clean staged database has an invalid SQLite header; aborting replace.".to_owned());
+    }
+
+    let dest = target_dir.join("metadata.db");
+    let tmp_dest = target_dir.join(format!(
+        ".metadata.db.ferrishelves-tmp-{}",
+        uuid::Uuid::new_v4()
+    ));
+
+    let copied = stream_copy_and_sync(local_clean_db, &tmp_dest)?;
+    let tmp_len = std::fs::metadata(&tmp_dest).map(|m| m.len()).unwrap_or(0);
+    if copied != expected_len || tmp_len != expected_len {
+        let _ = std::fs::remove_file(&tmp_dest);
+        return Err(format!(
+            "Size mismatch while staging replacement metadata.db (expected {expected_len}, got {tmp_len}); original preserved."
+        ));
+    }
+
+    // Clean stale WAL/SHM/journal sidecars on destination before swap.
+    for sidecar in ["metadata.db-wal", "metadata.db-shm", "metadata.db-journal"] {
+        let p = target_dir.join(sidecar);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+
+    // Primary atomic rename; swap fallback for Windows/FUSE; final streaming fallback if rename forbidden.
+    if std::fs::rename(&tmp_dest, &dest).is_err() {
+        let old_swap = target_dir.join(format!(
+            ".metadata.db.ferrishelves-old-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let moved_old = dest.exists() && std::fs::rename(&dest, &old_swap).is_ok();
+        if std::fs::rename(&tmp_dest, &dest).is_ok() {
+            if moved_old {
+                let _ = std::fs::remove_file(&old_swap);
+            }
+        } else {
+            if moved_old {
+                let _ = std::fs::rename(&old_swap, &dest);
+            }
+            let _ = std::fs::remove_file(&tmp_dest);
+            stream_copy_and_sync(local_clean_db, &dest).map_err(|e| {
+                format!("Failed to write repaired metadata.db into library folder: {e}")
+            })?;
+        }
+    }
+
+    let final_len = std::fs::metadata(&dest)
+        .map_err(|e| format!("Could not verify written metadata.db: {e}"))?
+        .len();
+    if final_len != expected_len {
+        return Err(format!(
+            "Post-write verification failed for metadata.db (expected {expected_len}, found {final_len} bytes)."
+        ));
+    }
+    if !has_valid_sqlite_header(&dest) {
+        return Err("Post-write verification failed: metadata.db header is not valid SQLite.".to_owned());
+    }
+
+    Ok(expected_len)
+}
+
+fn format_bytes_short(bytes: u64) -> String {
+    if bytes >= 1_048_576 {
+        format!("{:.2} MB", bytes as f64 / 1_048_576.0)
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn local_backup_dir_for(dir: &Path) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
+        .or_else(|| std::env::var_os("APPDATA").map(PathBuf::from))?;
+    let lib_label = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(sanitize_filename)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "library".to_owned());
+    let backup_dir = base.join("ferrishelves").join("backups").join(lib_label);
+    std::fs::create_dir_all(&backup_dir).ok()?;
+    Some(backup_dir)
+}
+
+/// Resolve user-supplied library path (directory, direct `metadata.db` file, or parent containing one library).
+fn resolve_library_dir(dir: &Path) -> PathBuf {
+    if dir.is_file()
+        && dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("metadata.db"))
+    {
+        dir.parent().unwrap_or(dir).to_path_buf()
+    } else if dir.join("metadata.db").exists() {
+        dir.to_path_buf()
+    } else {
+        let mut child_match = None;
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                if p.is_dir() && p.join("metadata.db").exists() {
+                    if child_match.is_none() {
+                        child_match = Some(p);
+                    } else {
+                        child_match = None;
+                        break;
+                    }
+                }
+            }
+        }
+        child_match.unwrap_or_else(|| dir.to_path_buf())
+    }
+}
 
 /// Decompiled from `sqlite_custom.so` (`0x14c0` step / `0x16b0`, `0x1770`, `0x1830` finalize):
 /// accumulates `(id, value)` pairs, sorts ascending by `id`, and joins with `sep`.
@@ -314,21 +596,42 @@ CREATE TABLE IF NOT EXISTS annotations (
     searchable_text TEXT NOT NULL DEFAULT '',
     UNIQUE(book, user_type, user, format, annot_type, annot_id)
 );
+CREATE INDEX IF NOT EXISTS books_authors_link_bidx ON books_authors_link(book);
+CREATE INDEX IF NOT EXISTS books_tags_link_bidx ON books_tags_link(book);
+CREATE INDEX IF NOT EXISTS books_series_link_bidx ON books_series_link(book);
+CREATE INDEX IF NOT EXISTS books_publishers_link_bidx ON books_publishers_link(book);
+CREATE INDEX IF NOT EXISTS books_ratings_link_bidx ON books_ratings_link(book);
+CREATE INDEX IF NOT EXISTS books_languages_link_bidx ON books_languages_link(book);
+CREATE INDEX IF NOT EXISTS comments_idx ON comments(book);
+CREATE INDEX IF NOT EXISTS data_idx ON data(book);
+CREATE INDEX IF NOT EXISTS identifiers_idx ON identifiers(book);
 "#;
 
-/// Create a brand-new Calibre-compatible `metadata.db` in `dir`.
-pub fn create_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create library folder: {e}"))?;
-    let db_path = dir.join("metadata.db");
-    let conn = Connection::open(&db_path)
+fn init_calibre_schema(db_path: &Path) -> Result<(), String> {
+    let conn = Connection::open(db_path)
         .map_err(|e| format!("Could not create metadata.db: {e}"))?;
-    conn.execute_batch(CALIBRE_SCHEMA_SQL)
-        .map_err(|e| format!("Schema initialization failed: {e}"))?;
+    register_calibre_sqlite_functions(&conn);
+    conn.execute_batch(&format!(
+        "PRAGMA journal_mode = DELETE;\nPRAGMA user_version = {CALIBRE_USER_VERSION};\n{CALIBRE_SCHEMA_SQL}"
+    ))
+    .map_err(|e| format!("Schema initialization failed: {e}"))?;
     let lib_uuid = uuid::Uuid::new_v4().to_string();
     let _ = conn.execute(
         "INSERT OR IGNORE INTO library_id (uuid) VALUES (?1)",
         params![lib_uuid],
     );
+    Ok(())
+}
+
+/// Create a brand-new Calibre-compatible `metadata.db` in `dir` via local staging + atomic replace.
+pub fn create_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
+    let _guard = DB_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    std::fs::create_dir_all(dir).map_err(|e| format!("Could not create library folder: {e}"))?;
+
+    let stage = TempDirGuard::new("ferrishelves_create")?;
+    let staged_db = stage.path().join("metadata.db");
+    init_calibre_schema(&staged_db)?;
+    atomic_replace_db(&staged_db, dir)?;
 
     let name = dir
         .file_name()
@@ -350,67 +653,18 @@ pub fn create_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
 }
 
 /// Open an existing Calibre library directory containing `metadata.db`.
+/// Always stages `metadata.db` locally first so remote OneDrive/rclone FUSE mounts
+/// never suffer SQLite locking failures or corruption.
 pub fn open_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
-    // Allow either the library directory itself, a direct `metadata.db` file path,
-    // or a parent directory with a single child folder containing `metadata.db`.
-    let resolved_dir = if dir.is_file()
-        && dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("metadata.db"))
-    {
-        dir.parent().unwrap_or(dir).to_path_buf()
-    } else if dir.join("metadata.db").exists() {
-        dir.to_path_buf()
-    } else {
-        let mut child_match = None;
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for ent in entries.flatten() {
-                let p = ent.path();
-                if p.is_dir() && p.join("metadata.db").exists() {
-                    if child_match.is_none() {
-                        child_match = Some(p);
-                    } else {
-                        child_match = None;
-                        break;
-                    }
-                }
-            }
-        }
-        child_match.unwrap_or_else(|| dir.to_path_buf())
-    };
+    let resolved_dir = resolve_library_dir(dir);
     let dir = resolved_dir.as_path();
 
-    let db_path = dir.join("metadata.db");
-    if !db_path.exists() {
-        return Err(format!(
-            "No metadata.db found inside {}. Pick a Calibre library folder or create a new one there.",
-            dir.display()
-        ));
-    }
+    let (_stage, staged_db, _sidecars) = stage_db_to_local(dir)?;
+    let conn = open_staged_sqlite_readonly(&staged_db)?;
+    read_library_snapshot_from_conn(&conn, dir)
+}
 
-    let open_immutable_uri = || -> rusqlite::Result<Connection> {
-        let uri = format!(
-            "file:{}?mode=ro&immutable=1",
-            db_path.to_string_lossy().replace('?', "%3F").replace('#', "%23")
-        );
-        Connection::open_with_flags(
-            uri,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    };
-
-    let conn = Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .or_else(|_| open_immutable_uri())
-    .or_else(|_| Connection::open(&db_path))
-    .map_err(|e| format!("Failed to open metadata.db: {e}"))?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(5));
-    register_calibre_sqlite_functions(&conn);
+fn read_library_snapshot_from_conn(conn: &Connection, dir: &Path) -> Result<LibrarySnapshot, String> {
 
     // Load lookup maps first
     let mut authors_by_book: HashMap<i64, Vec<String>> = HashMap::new();
@@ -520,13 +774,13 @@ pub fn open_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
     }
 
     let mut books = Vec::new();
+    let book_select_base = "SELECT id, title, COALESCE(sort, title), COALESCE(timestamp, ''), COALESCE(pubdate, ''), \
+                            COALESCE(series_index, 1.0), COALESCE(author_sort, ''), COALESCE(path, ''), \
+                            COALESCE(uuid, ''), COALESCE(has_cover, 0), COALESCE(last_modified, '') \
+                            FROM books";
     let mut stmt = conn
-        .prepare(
-            "SELECT id, title, COALESCE(sort, title), COALESCE(timestamp, ''), COALESCE(pubdate, ''), \
-             COALESCE(series_index, 1.0), COALESCE(author_sort, ''), COALESCE(path, ''), \
-             COALESCE(uuid, ''), COALESCE(has_cover, 0), COALESCE(last_modified, '') \
-             FROM books ORDER BY id DESC",
-        )
+        .prepare(&format!("{book_select_base} ORDER BY id DESC"))
+        .or_else(|_| conn.prepare(book_select_base))
         .map_err(|e| format!("Failed to query books table: {e}"))?;
 
     let rows = stmt
@@ -547,8 +801,8 @@ pub fn open_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
         })
         .map_err(|e| format!("Failed reading book rows: {e}"))?;
 
-    for row in rows.flatten() {
-        let (
+    for row in rows {
+        let Ok((
             id,
             title,
             title_sort,
@@ -560,7 +814,10 @@ pub fn open_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
             uuid,
             has_cover,
             last_modified,
-        ) = row;
+        )) = row
+        else {
+            continue;
+        };
 
         // IMPORTANT: Do NOT call `.exists()` or `read_dir()` per book here!
         // On remote cloud/FUSE mounts (like OneDrive) with thousands of books, per-book stat()
@@ -621,7 +878,7 @@ pub fn open_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
             identifiers: ids_by_book.remove(&id).unwrap_or_default(),
             formats,
             custom_values: BTreeMap::new(),
-            has_cover: has_cover || cover_path.is_some(),
+            has_cover,
             cover_path,
             cover_hue: hue,
             cover_template: tpl,
@@ -633,6 +890,56 @@ pub fn open_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
             read_progress: 0.0,
             chapters: Vec::new(),
         });
+    }
+    books.sort_by(|a, b| b.id.cmp(&a.id));
+
+    // Load annotations if present
+    let mut annotations = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, book, format, annot_id, annot_type, annot_data, searchable_text, timestamp FROM annotations",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, f64>(7).unwrap_or(0.0),
+            ))
+        }) {
+            for (_row_id, book_id, format, annot_id, annot_type_str, annot_data, searchable_text, ts) in rows.flatten() {
+                let annot_type = match annot_type_str.to_ascii_lowercase().as_str() {
+                    "bookmark" => AnnotationType::Bookmark,
+                    "note" => AnnotationType::Note,
+                    _ => AnnotationType::Highlight,
+                };
+                let (highlighted_text, notes, color, chapter) = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&annot_data) {
+                    (
+                        v.get("highlighted_text").and_then(|x| x.as_str()).unwrap_or(&searchable_text).to_owned(),
+                        v.get("notes").and_then(|x| x.as_str()).unwrap_or("").to_owned(),
+                        v.get("color").and_then(|x| x.as_str()).unwrap_or("amber").to_owned(),
+                        v.get("chapter").and_then(|x| x.as_str()).unwrap_or("").to_owned(),
+                    )
+                } else {
+                    (searchable_text, String::new(), "amber".to_owned(), String::new())
+                };
+                annotations.push(Annotation {
+                    id: annot_id,
+                    book_id,
+                    format: format.to_ascii_uppercase(),
+                    annot_type,
+                    chapter,
+                    highlighted_text,
+                    notes,
+                    color,
+                    timestamp: format!("{ts:.0}"),
+                    pos_frac: 0.0,
+                });
+            }
+        }
     }
 
     // Custom columns
@@ -698,19 +1005,20 @@ pub fn open_calibre_library(dir: &Path) -> Result<LibrarySnapshot, String> {
         custom_columns,
         virtual_libraries,
         saved_searches,
-        annotations: Vec::new(),
+        annotations,
         category_notes: Vec::new(),
         news_feeds: default_news_feeds(),
     })
 }
 
+#[allow(dead_code)]
 /// Persist a single book's metadata back into Calibre's `metadata.db` when a real library is loaded.
 pub fn persist_book_to_sqlite(dir: &Path, book: &Book) -> Result<(), String> {
     persist_books_batch_to_sqlite(dir, std::slice::from_ref(book))
 }
 
-/// Persist many books in a SINGLE SQLite transaction so importing thousands of books
-/// (including on remote OneDrive/NAS libraries) completes rapidly without blocking.
+/// Persist many books in a SINGLE local SQLite transaction, verify `PRAGMA quick_check`,
+/// and atomically replace `dir/metadata.db` so cloud/rclone/OneDrive mounts never corrupt.
 pub fn persist_books_batch_to_sqlite(dir: &Path, books: &[Book]) -> Result<(), String> {
     if books.is_empty() {
         return Ok(());
@@ -719,16 +1027,33 @@ pub fn persist_books_batch_to_sqlite(dir: &Path, books: &[Book]) -> Result<(), S
     if !db_path.exists() {
         return Ok(());
     }
-    let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
-    let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
-    register_calibre_sqlite_functions(&conn);
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let _guard = DB_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_stage, staged_db, _sidecars) = stage_db_to_local(dir)?;
 
-    for book in books {
-        persist_book_in_tx(&tx, book)?;
+    {
+        let conn = Connection::open(&staged_db).map_err(|e| e.to_string())?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+        register_calibre_sqlite_functions(&conn);
+        let _ = conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;");
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+
+        for book in books {
+            persist_book_in_tx(&tx, book)?;
+        }
+
+        tx.commit().map_err(|e| e.to_string())?;
+
+        let check = conn
+            .query_row::<String, _, _>("PRAGMA quick_check;", [], |r| r.get(0))
+            .map_err(|e| format!("Post-write quick_check failed: {e}"))?;
+        if !check.eq_ignore_ascii_case("ok") {
+            return Err(format!(
+                "Refusing to overwrite metadata.db because quick_check returned: {check}"
+            ));
+        }
     }
 
-    tx.commit().map_err(|e| e.to_string())?;
+    atomic_replace_db(&staged_db, dir)?;
     Ok(())
 }
 
@@ -763,9 +1088,10 @@ fn persist_book_in_tx(tx: &rusqlite::Transaction<'_>, book: &Book) -> Result<(),
         if a.is_empty() {
             continue;
         }
+        let author_sort = make_author_sort(a);
         let _ = tx.execute(
-            "INSERT OR IGNORE INTO authors (name, sort) VALUES (?1, ?1)",
-            params![a],
+            "INSERT OR IGNORE INTO authors (name, sort) VALUES (?1, ?2)",
+            params![a, author_sort],
         );
         if let Ok(aid) = tx.query_row::<i64, _, _>(
             "SELECT id FROM authors WHERE name = ?1",
@@ -804,9 +1130,10 @@ fn persist_book_in_tx(tx: &rusqlite::Transaction<'_>, book: &Book) -> Result<(),
     if let Some(series) = &book.series {
         let s = series.trim();
         if !s.is_empty() {
+            let series_sort = make_title_sort(s);
             let _ = tx.execute(
-                "INSERT OR IGNORE INTO series (name, sort) VALUES (?1, ?1)",
-                params![s],
+                "INSERT OR IGNORE INTO series (name, sort) VALUES (?1, ?2)",
+                params![s, series_sort],
             );
             if let Ok(sid) = tx.query_row::<i64, _, _>(
                 "SELECT id FROM series WHERE name = ?1",
@@ -867,11 +1194,41 @@ fn persist_book_in_tx(tx: &rusqlite::Transaction<'_>, book: &Book) -> Result<(),
         }
     }
 
-    // Comments
+    // Languages
     let _ = tx.execute(
-        "INSERT INTO comments (book, text) VALUES (?1, ?2) ON CONFLICT(book) DO UPDATE SET text=excluded.text",
-        params![book.id, book.comments],
+        "DELETE FROM books_languages_link WHERE book = ?1",
+        params![book.id],
     );
+    for (idx, lang) in book.languages.iter().enumerate() {
+        let code = lang.trim().to_ascii_lowercase();
+        if code.is_empty() {
+            continue;
+        }
+        let _ = tx.execute(
+            "INSERT OR IGNORE INTO languages (lang_code) VALUES (?1)",
+            params![code],
+        );
+        if let Ok(lid) = tx.query_row::<i64, _, _>(
+            "SELECT id FROM languages WHERE lang_code = ?1",
+            params![code],
+            |r| r.get(0),
+        ) {
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO books_languages_link (book, lang_code, item_order) VALUES (?1, ?2, ?3)",
+                params![book.id, lid, idx as i64],
+            );
+        }
+    }
+
+    // Comments
+    if book.comments.trim().is_empty() {
+        let _ = tx.execute("DELETE FROM comments WHERE book = ?1", params![book.id]);
+    } else {
+        let _ = tx.execute(
+            "INSERT INTO comments (book, text) VALUES (?1, ?2) ON CONFLICT(book) DO UPDATE SET text=excluded.text",
+            params![book.id, book.comments],
+        );
+    }
 
     // Identifiers
     let _ = tx.execute("DELETE FROM identifiers WHERE book = ?1", params![book.id]);
@@ -898,47 +1255,424 @@ fn persist_book_in_tx(tx: &rusqlite::Transaction<'_>, book: &Book) -> Result<(),
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn delete_book_from_sqlite(dir: &Path, book_id: i64) -> Result<(), String> {
+    delete_books_batch_from_sqlite(dir, &[book_id])
+}
+
+/// Delete one or more books from `metadata.db` via local staging + `quick_check` + atomic replace.
+pub fn delete_books_batch_from_sqlite(dir: &Path, book_ids: &[i64]) -> Result<(), String> {
+    if book_ids.is_empty() {
+        return Ok(());
+    }
     let db_path = dir.join("metadata.db");
     if !db_path.exists() {
         return Ok(());
     }
-    let conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
-    register_calibre_sqlite_functions(&conn);
-    for sql in [
-        "DELETE FROM books_authors_link WHERE book = ?1",
-        "DELETE FROM books_tags_link WHERE book = ?1",
-        "DELETE FROM books_series_link WHERE book = ?1",
-        "DELETE FROM books_publishers_link WHERE book = ?1",
-        "DELETE FROM books_ratings_link WHERE book = ?1",
-        "DELETE FROM books_languages_link WHERE book = ?1",
-        "DELETE FROM comments WHERE book = ?1",
-        "DELETE FROM data WHERE book = ?1",
-        "DELETE FROM identifiers WHERE book = ?1",
-        "DELETE FROM books WHERE id = ?1",
-    ] {
-        let _ = conn.execute(sql, params![book_id]);
+    let _guard = DB_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (_stage, staged_db, _sidecars) = stage_db_to_local(dir)?;
+
+    {
+        let conn = Connection::open(&staged_db).map_err(|e| e.to_string())?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+        register_calibre_sqlite_functions(&conn);
+        let _ = conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;");
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        for &book_id in book_ids {
+            for sql in [
+                "DELETE FROM books_authors_link WHERE book = ?1",
+                "DELETE FROM books_tags_link WHERE book = ?1",
+                "DELETE FROM books_series_link WHERE book = ?1",
+                "DELETE FROM books_publishers_link WHERE book = ?1",
+                "DELETE FROM books_ratings_link WHERE book = ?1",
+                "DELETE FROM books_languages_link WHERE book = ?1",
+                "DELETE FROM comments WHERE book = ?1",
+                "DELETE FROM data WHERE book = ?1",
+                "DELETE FROM identifiers WHERE book = ?1",
+                "DELETE FROM annotations WHERE book = ?1",
+                "DELETE FROM books WHERE id = ?1",
+            ] {
+                let _ = tx.execute(sql, params![book_id]);
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+
+        let check = conn
+            .query_row::<String, _, _>("PRAGMA quick_check;", [], |r| r.get(0))
+            .map_err(|e| format!("Post-delete quick_check failed: {e}"))?;
+        if !check.eq_ignore_ascii_case("ok") {
+            return Err(format!(
+                "Refusing to overwrite metadata.db because quick_check returned: {check}"
+            ));
+        }
     }
+
+    atomic_replace_db(&staged_db, dir)?;
     Ok(())
 }
 
-/// Library Maintenance -> Check Library diagnostics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CorruptionKind {
+    Healthy,
+    Missing,
+    InvalidHeaderOrTruncated,
+    IndexOrCollationOnly,
+    BTreeOrTableCorruption,
+    IoOrLockError(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct DatabaseDiagnostics {
+    pub db_path: PathBuf,
+    pub db_exists: bool,
+    pub file_size_bytes: u64,
+    pub has_valid_header: bool,
+    pub sidecars_present: Vec<String>,
+    pub journal_mode: String,
+    pub user_version: i64,
+    pub integrity_ok: bool,
+    pub integrity_errors: Vec<String>,
+    pub corruption_kind: CorruptionKind,
+    pub table_counts: Vec<(String, Result<usize, String>)>,
+    pub human_summary: String,
+    pub recommended_action: String,
+}
+
+impl DatabaseDiagnostics {
+    pub fn to_report_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let status_badge = match self.corruption_kind {
+            CorruptionKind::Healthy => "✓ HEALTHY",
+            CorruptionKind::IndexOrCollationOnly => "⚠ INDEX / COLLATION ISSUE (TABLES READABLE)",
+            CorruptionKind::Missing => "✗ MISSING",
+            CorruptionKind::InvalidHeaderOrTruncated => "✗ INVALID / TRUNCATED FILE",
+            CorruptionKind::BTreeOrTableCorruption => "✗ CORRUPTED B-TREE / TABLE",
+            CorruptionKind::IoOrLockError(_) => "✗ I/O OR LOCK ERROR",
+        };
+        lines.push(format!("Status: {status_badge}"));
+        lines.push(format!(
+            "Database: {} ({})",
+            self.db_path.display(),
+            format_bytes_short(self.file_size_bytes)
+        ));
+        if self.db_exists {
+            lines.push(format!(
+                "Header valid: {}   |   journal_mode: {}   |   user_version: {}",
+                if self.has_valid_header { "yes" } else { "NO" },
+                if self.journal_mode.is_empty() {
+                    "unknown"
+                } else {
+                    self.journal_mode.as_str()
+                },
+                self.user_version
+            ));
+        }
+        if !self.sidecars_present.is_empty() {
+            lines.push(format!(
+                "⚠ Sidecar files found: {} (stale WAL/SHM/journal sidecars often cause corruption on OneDrive/rclone)",
+                self.sidecars_present.join(", ")
+            ));
+        }
+        lines.push(format!("Summary: {}", self.human_summary));
+        lines.push(format!("Recommended: {}", self.recommended_action));
+
+        if !self.integrity_ok && !self.integrity_errors.is_empty() {
+            let shown = self.integrity_errors.len().min(20);
+            lines.push(format!(
+                "PRAGMA integrity_check findings (showing {shown} of {}):",
+                self.integrity_errors.len()
+            ));
+            for err in self.integrity_errors.iter().take(20) {
+                lines.push(format!("  • {err}"));
+            }
+            if self.integrity_errors.len() > 20 {
+                lines.push(format!(
+                    "  … ({} more findings omitted)",
+                    self.integrity_errors.len() - 20
+                ));
+            }
+        }
+
+        if !self.table_counts.is_empty() {
+            lines.push("Table readability & row counts:".to_owned());
+            let mut row_parts = Vec::new();
+            let mut failing_tables = Vec::new();
+            for (tbl, res) in &self.table_counts {
+                match res {
+                    Ok(cnt) => row_parts.push(format!("{tbl}: {cnt}")),
+                    Err(e) => failing_tables.push(format!("  ✗ {tbl}: {e}")),
+                }
+            }
+            if !row_parts.is_empty() {
+                for chunk in row_parts.chunks(4) {
+                    lines.push(format!("  {}", chunk.join("   |   ")));
+                }
+            }
+            for f in failing_tables {
+                lines.push(f);
+            }
+        }
+
+        lines
+    }
+
+    pub fn concise_status(&self) -> String {
+        if self.integrity_ok {
+            "ok".to_owned()
+        } else if let Some(first) = self.integrity_errors.first() {
+            if self.integrity_errors.len() > 1 {
+                format!("{first} (+{} more)", self.integrity_errors.len() - 1)
+            } else {
+                first.clone()
+            }
+        } else {
+            self.human_summary.clone()
+        }
+    }
+}
+
+const CORE_CALIBRE_TABLES: &[&str] = &[
+    "books",
+    "authors",
+    "tags",
+    "series",
+    "publishers",
+    "ratings",
+    "languages",
+    "comments",
+    "data",
+    "identifiers",
+    "custom_columns",
+    "preferences",
+    "annotations",
+    "library_id",
+];
+
+fn is_index_or_collation_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("index")
+        || low.contains("collation")
+        || low.contains("wrong # of entries")
+        || low.contains("missing from index")
+}
+
+fn diagnose_staged_db(
+    staged_db: &Path,
+    orig_db: &Path,
+    sidecars_present: Vec<String>,
+) -> DatabaseDiagnostics {
+    let file_size_bytes = std::fs::metadata(staged_db)
+        .or_else(|_| std::fs::metadata(orig_db))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let valid_header = file_size_bytes >= SQLITE_MIN_VALID_SIZE && has_valid_sqlite_header(staged_db);
+
+    if !valid_header {
+        return DatabaseDiagnostics {
+            db_path: orig_db.to_path_buf(),
+            db_exists: true,
+            file_size_bytes,
+            has_valid_header: false,
+            sidecars_present,
+            journal_mode: String::new(),
+            user_version: 0,
+            integrity_ok: false,
+            integrity_errors: vec![format!(
+                "Invalid SQLite header or truncated file ({} bytes)",
+                file_size_bytes
+            )],
+            corruption_kind: CorruptionKind::InvalidHeaderOrTruncated,
+            table_counts: Vec::new(),
+            human_summary: "metadata.db is truncated or does not contain a valid SQLite header (common after an interrupted rclone/OneDrive upload).".to_owned(),
+            recommended_action: "Run 'Rebuild from metadata.opf' (or 'Repair SQLite (Safe)' which falls back to fast parallel OPF rebuild automatically).".to_owned(),
+        };
+    }
+
+    let conn = match open_staged_sqlite_readonly(staged_db) {
+        Ok(c) => c,
+        Err(e) => {
+            return DatabaseDiagnostics {
+                db_path: orig_db.to_path_buf(),
+                db_exists: true,
+                file_size_bytes,
+                has_valid_header: true,
+                sidecars_present,
+                journal_mode: String::new(),
+                user_version: 0,
+                integrity_ok: false,
+                integrity_errors: vec![e.clone()],
+                corruption_kind: CorruptionKind::IoOrLockError(e.clone()),
+                table_counts: Vec::new(),
+                human_summary: format!("Could not open staged copy of metadata.db: {e}"),
+                recommended_action: "Run 'Repair SQLite (Safe)' or 'Rebuild from metadata.opf'.".to_owned(),
+            };
+        }
+    };
+
+    let journal_mode = conn
+        .query_row("PRAGMA journal_mode;", [], |r| r.get::<_, String>(0))
+        .unwrap_or_default();
+    let user_version = conn
+        .query_row("PRAGMA user_version;", [], |r| r.get::<_, i64>(0))
+        .unwrap_or(0);
+
+    let mut integrity_errors = Vec::new();
+    match conn.prepare("PRAGMA integrity_check(50);") {
+        Ok(mut stmt) => match stmt.query_map([], |r| r.get::<_, String>(0)) {
+            Ok(rows) => {
+                for row in rows {
+                    match row {
+                        Ok(s) => integrity_errors.push(s),
+                        Err(e) => integrity_errors.push(format!("integrity_check error: {e}")),
+                    }
+                }
+            }
+            Err(e) => integrity_errors.push(format!("integrity_check query failed: {e}")),
+        },
+        Err(e) => integrity_errors.push(format!("integrity_check prepare failed: {e}")),
+    }
+
+    let integrity_ok = integrity_errors.len() == 1
+        && integrity_errors[0].eq_ignore_ascii_case("ok");
+
+    let mut table_counts = Vec::with_capacity(CORE_CALIBRE_TABLES.len());
+    for &tbl in CORE_CALIBRE_TABLES {
+        let count_res = conn
+            .query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .map(|n| n.max(0) as usize)
+            .map_err(|e| e.to_string());
+        table_counts.push((tbl.to_owned(), count_res));
+    }
+
+    let books_readable = table_counts
+        .iter()
+        .find(|(t, _)| t == "books")
+        .is_some_and(|(_, r)| r.is_ok());
+
+    let (corruption_kind, human_summary, recommended_action) = if integrity_ok {
+        let books_cnt = table_counts
+            .iter()
+            .find(|(t, _)| t == "books")
+            .and_then(|(_, r)| r.as_ref().ok())
+            .copied()
+            .unwrap_or(0);
+        if !sidecars_present.is_empty() {
+            (
+                CorruptionKind::Healthy,
+                format!("SQLite integrity is OK ({books_cnt} books), though stale sidecar files exist on the library folder."),
+                "Run 'Repair SQLite (Safe)' once to clean stale sidecars and ensure journal_mode=DELETE for OneDrive/rclone safety.".to_owned(),
+            )
+        } else {
+            (
+                CorruptionKind::Healthy,
+                format!("SQLite database is healthy ({books_cnt} books indexed, zero integrity errors)."),
+                "No repair needed.".to_owned(),
+            )
+        }
+    } else {
+        let all_index_or_coll = !integrity_errors.is_empty()
+            && integrity_errors.iter().all(|e| is_index_or_collation_error(e));
+        if all_index_or_coll && books_readable {
+            (
+                CorruptionKind::IndexOrCollationOnly,
+                "All data tables are readable, but one or more SQLite indexes or Calibre collation sequences are out of sync (common after rclone/OneDrive sync or Calibre ICU collation differences).".to_owned(),
+                "Run 'Repair SQLite (Safe)' — fast local REINDEX + VACUUM INTO will fix this in seconds without re-scanning folders.".to_owned(),
+            )
+        } else if books_readable {
+            (
+                CorruptionKind::BTreeOrTableCorruption,
+                "SQLite detected structural corruption, but the books table is still readable. Fast local salvage can likely recover rows without scanning every folder.".to_owned(),
+                "Run 'Repair SQLite (Safe)' first (tries local REINDEX/VACUUM INTO, then row-by-row salvage before falling back to OPF rebuild).".to_owned(),
+            )
+        } else {
+            (
+                CorruptionKind::BTreeOrTableCorruption,
+                "SQLite detected severe corruption preventing full reads of the books table.".to_owned(),
+                "Run 'Repair SQLite (Safe)' or 'Rebuild from metadata.opf' to reconstruct metadata.db from your book folders in parallel.".to_owned(),
+            )
+        }
+    };
+
+    DatabaseDiagnostics {
+        db_path: orig_db.to_path_buf(),
+        db_exists: true,
+        file_size_bytes,
+        has_valid_header: true,
+        sidecars_present,
+        journal_mode,
+        user_version,
+        integrity_ok,
+        integrity_errors: if integrity_ok {
+            Vec::new()
+        } else {
+            integrity_errors
+        },
+        corruption_kind,
+        table_counts,
+        human_summary,
+        recommended_action,
+    }
+}
+
+/// Perform deep, read-only local-staged diagnostics on a Calibre library's `metadata.db`.
+/// Safe to run on OneDrive / rclone FUSE mounts — never opens RW or holds locks on the remote file.
+pub fn diagnose_calibre_database(dir: &Path) -> DatabaseDiagnostics {
+    let resolved = resolve_library_dir(dir);
+    let db_path = resolved.join("metadata.db");
+    if !db_path.exists() {
+        return DatabaseDiagnostics {
+            db_path,
+            db_exists: false,
+            file_size_bytes: 0,
+            has_valid_header: false,
+            sidecars_present: Vec::new(),
+            journal_mode: String::new(),
+            user_version: 0,
+            integrity_ok: false,
+            integrity_errors: vec!["metadata.db not found".to_owned()],
+            corruption_kind: CorruptionKind::Missing,
+            table_counts: Vec::new(),
+            human_summary: "No metadata.db file exists in this folder.".to_owned(),
+            recommended_action: "Run 'Rebuild from metadata.opf' to recreate metadata.db from your book folders.".to_owned(),
+        };
+    }
+
+    match stage_db_to_local(&resolved) {
+        Ok((_stage, staged_db, sidecars)) => diagnose_staged_db(&staged_db, &db_path, sidecars),
+        Err(e) => DatabaseDiagnostics {
+            db_path,
+            db_exists: true,
+            file_size_bytes: std::fs::metadata(resolved.join("metadata.db"))
+                .map(|m| m.len())
+                .unwrap_or(0),
+            has_valid_header: false,
+            sidecars_present: Vec::new(),
+            journal_mode: String::new(),
+            user_version: 0,
+            integrity_ok: false,
+            integrity_errors: vec![e.clone()],
+            corruption_kind: CorruptionKind::IoOrLockError(e.clone()),
+            table_counts: Vec::new(),
+            human_summary: format!("Could not copy metadata.db locally for inspection: {e}"),
+            recommended_action: "Wait for rclone/OneDrive to finish syncing or ensure the folder is accessible, then retry.".to_owned(),
+        },
+    }
+}
+
+/// Library Maintenance -> Check Library diagnostics (cloud/rclone safe — zero per-book FUSE stat calls).
 pub fn check_library_integrity(dir: Option<&Path>, books: &[Book]) -> Vec<String> {
     let mut report = Vec::new();
     if let Some(d) = dir {
-        let db_path = d.join("metadata.db");
-        if db_path.exists() {
-            match Connection::open(&db_path)
-                .and_then(|c| c.query_row::<String, _, _>("PRAGMA integrity_check", [], |r| r.get(0)))
-            {
-                Ok(res) => report.push(format!("SQLite PRAGMA integrity_check: {res}")),
-                Err(e) => report.push(format!("SQLite error: {e}")),
-            }
-        } else {
-            report.push("Warning: metadata.db missing in library folder.".to_owned());
-        }
+        let diag = diagnose_calibre_database(d);
+        report.extend(diag.to_report_lines());
+        report.push(String::new());
     } else {
-        report.push("Running in Studio Workspace Library (in-memory + exportable to metadata.db).".to_owned());
+        report.push(
+            "Running in Studio Workspace Library (in-memory + exportable to metadata.db)."
+                .to_owned(),
+        );
     }
 
     let missing_formats = books.iter().filter(|b| b.formats.is_empty()).count();
@@ -949,29 +1683,19 @@ pub fn check_library_integrity(dir: Option<&Path>, books: &[Book]) -> Vec<String
         .count();
     let missing_tags = books.iter().filter(|b| b.tags.is_empty()).count();
 
-    report.push(format!("Total books indexed: {}", books.len()));
-    report.push(format!("Books without files/formats: {missing_formats}"));
-    report.push(format!("Books without cover art: {missing_covers}"));
-    report.push(format!("Books without ISBN identifier: {missing_isbn}"));
-    report.push(format!("Books without tags: {missing_tags}"));
+    report.push("Loaded workspace summary:".to_owned());
+    report.push(format!("  Total books indexed: {}", books.len()));
+    report.push(format!("  Books without files/formats: {missing_formats}"));
+    report.push(format!("  Books without cover art: {missing_covers}"));
+    report.push(format!("  Books without ISBN identifier: {missing_isbn}"));
+    report.push(format!("  Books without tags: {missing_tags}"));
 
-    if let Some(d) = dir {
-        let mut missing_disk = 0usize;
-        for b in books {
-            for f in &b.formats {
-                if let Some(p) = &f.path {
-                    if !p.exists() {
-                        missing_disk += 1;
-                    }
-                }
-            }
-        }
-        report.push(format!(
-            "Missing format files on disk ({}): {missing_disk}",
-            d.display()
-        ));
+    if dir.is_some() {
+        report.push(
+            "  Disk file verification is performed asynchronously via 'Rescan Folder…' to keep cloud/rclone libraries responsive."
+                .to_owned(),
+        );
     }
-    report.push("Check complete — no fatal library corruption detected.".to_owned());
     report
 }
 
@@ -1658,8 +2382,21 @@ pub struct LibraryRescanReport {
     pub extra_formats: Vec<ExtraFormatCandidate>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RepairProgress {
+    pub phase: String,
+    pub detail: String,
+    pub done: usize,
+    pub total: usize,
+    pub books_found: usize,
+    pub opf_read: usize,
+}
+
 #[derive(Default)]
 struct OpfMetadata {
+    calibre_id: Option<i64>,
+    uuid: Option<String>,
+    timestamp: String,
     title: String,
     authors: Vec<String>,
     publisher: String,
@@ -1673,11 +2410,26 @@ struct OpfMetadata {
     rating: u8,
 }
 
+fn resolve_general_ref(r: &quick_xml::events::BytesRef<'_>) -> String {
+    if let Ok(Some(ch)) = r.resolve_char_ref() {
+        return ch.to_string();
+    }
+    match r.as_ref() {
+        "amp" => "&".to_owned(),
+        "lt" => "<".to_owned(),
+        "gt" => ">".to_owned(),
+        "quot" => "\"".to_owned(),
+        "apos" => "'".to_owned(),
+        "nbsp" => " ".to_owned(),
+        _ => String::new(),
+    }
+}
+
 fn parse_calibre_metadata_opf(path: &Path) -> Option<OpfMetadata> {
     let xml = std::fs::read_to_string(path).ok()?;
     let mut reader = Reader::from_str(&xml);
-    let mut buf = Vec::new();
     let mut cur_tag = String::new();
+    let mut cur_text = String::new();
     let mut cur_id_scheme = String::new();
     let mut out = OpfMetadata {
         series_index: 1.0,
@@ -1685,18 +2437,19 @@ fn parse_calibre_metadata_opf(path: &Path) -> Option<OpfMetadata> {
     };
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = raw.rsplit(':').next().unwrap_or(&raw).to_ascii_lowercase();
+                let qname = e.name();
+                let raw = qname.as_ref();
+                let local = raw.rsplit(':').next().unwrap_or(raw).to_ascii_lowercase();
                 cur_tag = local.clone();
+                cur_text.clear();
                 if local == "identifier" {
                     cur_id_scheme = "isbn".to_owned();
                     for a in e.attributes().flatten() {
-                        let k = String::from_utf8_lossy(a.key.as_ref()).to_ascii_lowercase();
+                        let k = a.key.as_ref().to_ascii_lowercase();
                         if k.ends_with("scheme") {
-                            cur_id_scheme =
-                                String::from_utf8_lossy(&a.value).to_ascii_lowercase();
+                            cur_id_scheme = a.value.to_ascii_lowercase();
                         }
                     }
                 } else if local == "meta" {
@@ -1704,15 +2457,24 @@ fn parse_calibre_metadata_opf(path: &Path) -> Option<OpfMetadata> {
                 }
             }
             Ok(Event::Empty(e)) => {
-                let raw = String::from_utf8_lossy(e.name().as_ref()).into_owned();
-                let local = raw.rsplit(':').next().unwrap_or(&raw).to_ascii_lowercase();
+                let qname = e.name();
+                let raw = qname.as_ref();
+                let local = raw.rsplit(':').next().unwrap_or(raw).to_ascii_lowercase();
                 if local == "meta" {
                     parse_calibre_opf_meta_attrs(&e, &mut out);
                 }
             }
             Ok(Event::Text(t)) => {
-                let txt = t.unescape().map(|c| c.into_owned()).unwrap_or_default();
-                let val = txt.trim();
+                cur_text.push_str(&t.xml_content(quick_xml::XmlVersion::Implicit1_0));
+            }
+            Ok(Event::CData(c)) => {
+                cur_text.push_str(c.as_ref());
+            }
+            Ok(Event::GeneralRef(r)) => {
+                cur_text.push_str(&resolve_general_ref(&r));
+            }
+            Ok(Event::End(_)) => {
+                let val = cur_text.trim();
                 if !val.is_empty() {
                     match cur_tag.as_str() {
                         "title" if out.title.is_empty() => out.title = val.to_owned(),
@@ -1727,7 +2489,17 @@ fn parse_calibre_metadata_opf(path: &Path) -> Option<OpfMetadata> {
                         "language" => out.languages.push(val.to_owned()),
                         "subject" => out.tags.push(val.to_owned()),
                         "identifier" => {
-                            if cur_id_scheme != "calibre" && cur_id_scheme != "uuid" {
+                            if cur_id_scheme == "calibre" {
+                                if let Ok(id) = val.parse::<i64>() {
+                                    if id > 0 {
+                                        out.calibre_id = Some(id);
+                                    }
+                                }
+                            } else if cur_id_scheme == "uuid" {
+                                if !val.is_empty() {
+                                    out.uuid = Some(val.to_owned());
+                                }
+                            } else {
                                 out.identifiers
                                     .insert(cur_id_scheme.clone(), val.replace("urn:isbn:", ""));
                             }
@@ -1735,12 +2507,12 @@ fn parse_calibre_metadata_opf(path: &Path) -> Option<OpfMetadata> {
                         _ => {}
                     }
                 }
+                cur_tag.clear();
+                cur_text.clear();
             }
-            Ok(Event::End(_)) => cur_tag.clear(),
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
 
     Some(out)
@@ -1751,8 +2523,8 @@ fn parse_calibre_opf_meta_attrs(e: &quick_xml::events::BytesStart<'_>, out: &mut
     let mut content = String::new();
     for a in e.attributes().flatten() {
         match a.key.as_ref() {
-            b"name" => name = String::from_utf8_lossy(&a.value).into_owned(),
-            b"content" => content = String::from_utf8_lossy(&a.value).into_owned(),
+            "name" => name = a.value.into_owned(),
+            "content" => content = a.value.into_owned(),
             _ => {}
         }
     }
@@ -1770,7 +2542,27 @@ fn parse_calibre_opf_meta_attrs(e: &quick_xml::events::BytesStart<'_>, out: &mut
                 out.rating = r.round().clamp(0.0, 10.0) as u8;
             }
         }
+        "calibre:timestamp" => {
+            let trimmed = content.trim();
+            if !trimmed.is_empty() {
+                out.timestamp = trimmed.chars().take(10).collect();
+            }
+        }
         _ => {}
+    }
+}
+
+fn extract_calibre_id_suffix(folder_name: &str) -> Option<i64> {
+    let trimmed = folder_name.trim();
+    let open_idx = trimmed.rfind(" (")?;
+    if !trimmed.ends_with(')') {
+        return None;
+    }
+    let inside = &trimmed[open_idx + 2..trimmed.len() - 1];
+    if !inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit()) {
+        inside.parse::<i64>().ok().filter(|&id| id > 0)
+    } else {
+        None
     }
 }
 
@@ -1794,90 +2586,270 @@ fn normalize_rel_path(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-/// Recursively scan a Calibre library folder to detect:
-/// 1) Orphan book folders / files that exist on disk (e.g. merged from an older library)
-///    but are NOT registered in `metadata.db`.
-/// 2) Unregistered extra e-book format files inside already-indexed book folders.
+struct ScannedDir {
+    dir: PathBuf,
+    files: Vec<(PathBuf, u64)>,
+    opf_path: Option<PathBuf>,
+    cover_path: Option<PathBuf>,
+}
+
+fn emit_progress(
+    on_progress: Option<&(dyn Fn(RepairProgress) + Send + Sync)>,
+    phase: &str,
+    detail: impl Into<String>,
+    done: usize,
+    total: usize,
+    books_found: usize,
+    opf_read: usize,
+) {
+    if let Some(cb) = on_progress {
+        cb(RepairProgress {
+            phase: phase.to_owned(),
+            detail: detail.into(),
+            done,
+            total,
+            books_found,
+            opf_read,
+        });
+    }
+}
+
+fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+#[allow(dead_code)]
+/// Recursively scan a Calibre library folder (compat wrapper with default options).
 pub fn scan_library_directory_for_orphans(
     root_dir: &Path,
     existing_books: &[Book],
     start_next_id: i64,
 ) -> LibraryRescanReport {
+    scan_library_directory_for_orphans_with_progress(
+        root_dir,
+        existing_books,
+        start_next_id,
+        false,
+        None,
+        None,
+    )
+    .unwrap_or_default()
+}
+
+/// Fast, parallel, cancellable single-pass Calibre folder scanner:
+/// - Zero `std::fs::canonicalize()` and zero redundant `.exists()`/`is_dir()` calls
+/// - Uses `entry.file_type()` and captures file size + `metadata.opf` + `cover.*` in the single `read_dir` pass
+/// - Bounded 6-thread parallel directory walk and 6-thread parallel OPF parsing
+/// - Never downloads/parses full EPUB archives (cloud/rclone safe)
+pub fn scan_library_directory_for_orphans_with_progress(
+    root_dir: &Path,
+    existing_books: &[Book],
+    start_next_id: i64,
+    preserve_calibre_ids: bool,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_progress: Option<&(dyn Fn(RepairProgress) + Send + Sync)>,
+) -> Result<LibraryRescanReport, String> {
     let mut report = LibraryRescanReport {
         root_dir: root_dir.to_path_buf(),
         ..Default::default()
     };
     if !root_dir.exists() || !root_dir.is_dir() {
-        return report;
+        return Ok(report);
     }
 
     let ext_set: HashSet<&str> = BOOK_EXTENSIONS.iter().copied().collect();
 
     // Map normalized relative directories -> existing book index
+    // Map normalized relative file paths -> present in existing library
     let mut indexed_dirs: HashMap<String, usize> = HashMap::new();
-    let mut indexed_paths: HashSet<PathBuf> = HashSet::new();
+    let mut indexed_rel_files: HashSet<String> = HashSet::new();
     for (i, b) in existing_books.iter().enumerate() {
         if !b.rel_path.trim().is_empty() {
             indexed_dirs.insert(normalize_rel_path(Path::new(&b.rel_path)), i);
         }
         for f in &b.formats {
             if let Some(p) = &f.path {
-                indexed_paths.insert(p.clone());
-                if let Ok(canon) = std::fs::canonicalize(p) {
-                    indexed_paths.insert(canon);
+                if let Ok(rel) = p.strip_prefix(root_dir) {
+                    indexed_rel_files.insert(normalize_rel_path(rel));
                 }
+            } else if !b.rel_path.trim().is_empty() {
+                indexed_rel_files.insert(normalize_rel_path(
+                    &Path::new(&b.rel_path).join(&f.filename),
+                ));
             }
         }
     }
 
-    // Group discovered e-book files by containing directory
-    let mut dir_files: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-    let mut stack = vec![root_dir.to_path_buf()];
+    // Phase 1: Bounded 6-thread single-pass parallel directory walk
+    let scanned_dirs_count = AtomicUsize::new(0);
+    let scanned_files_count = AtomicUsize::new(0);
+    let discovered_book_dirs = AtomicUsize::new(0);
 
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        report.scanned_dirs += 1;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let fname = entry.file_name();
-            let fname_str = fname.to_string_lossy();
+    let queue_state: (Mutex<(Vec<PathBuf>, usize)>, Condvar) =
+        (Mutex::new((vec![root_dir.to_path_buf()], 0)), Condvar::new());
+    let collected_dirs: Mutex<Vec<ScannedDir>> = Mutex::new(Vec::new());
 
-            // Skip hidden/system folders (.caltrash, .calnotes, .git, etc.)
-            if fname_str.starts_with('.') {
-                continue;
-            }
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.is_file() {
-                report.scanned_files += 1;
-                if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                    let ext_low = ext.to_ascii_lowercase();
-                    // Avoid treating ZIP archives that aren't comic/book folders if root-level backup
-                    if ext_set.contains(ext_low.as_str()) {
-                        dir_files.entry(dir.clone()).or_default().push(path);
+    emit_progress(
+        on_progress,
+        "Scanning library folders",
+        format!("Starting parallel scan of {}", root_dir.display()),
+        0,
+        0,
+        0,
+        0,
+    );
+
+    std::thread::scope(|scope| {
+        for _ in 0..SCAN_WORKER_THREADS {
+            scope.spawn(|| {
+                let (lock, cvar) = &queue_state;
+                let mut local_dirs: Vec<ScannedDir> = Vec::new();
+                'work: loop {
+                    if is_cancelled(cancel) {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.0.clear();
+                        cvar.notify_all();
+                        break 'work;
+                    }
+
+                    let dir = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if is_cancelled(cancel) {
+                                st.0.clear();
+                                cvar.notify_all();
+                                break 'work;
+                            }
+                            if let Some(next) = st.0.pop() {
+                                st.1 += 1;
+                                break next;
+                            }
+                            if st.1 == 0 {
+                                cvar.notify_all();
+                                break 'work;
+                            }
+                            st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+
+                    let mut subdirs: Vec<PathBuf> = Vec::new();
+                    let mut ebook_files: Vec<(PathBuf, u64)> = Vec::new();
+                    let mut opf_path: Option<PathBuf> = None;
+                    let mut cover_path: Option<PathBuf> = None;
+                    let mut file_count = 0usize;
+
+                    if let Ok(entries) = std::fs::read_dir(&dir) {
+                        let d_cnt = scanned_dirs_count.fetch_add(1, Ordering::Relaxed) + 1;
+                        for entry in entries.flatten() {
+                            if is_cancelled(cancel) {
+                                break;
+                            }
+                            let fname = entry.file_name();
+                            let fname_str = fname.to_string_lossy();
+                            if fname_str.starts_with('.') {
+                                continue;
+                            }
+                            let Ok(ft) = entry.file_type() else {
+                                continue;
+                            };
+                            if ft.is_dir() {
+                                subdirs.push(entry.path());
+                            } else if ft.is_file() {
+                                file_count += 1;
+                                let lower = fname_str.to_ascii_lowercase();
+                                if lower == "metadata.opf" {
+                                    opf_path = Some(entry.path());
+                                    continue;
+                                }
+                                if cover_path.is_none()
+                                    && matches!(lower.as_str(), "cover.jpg" | "cover.png" | "cover.webp")
+                                {
+                                    cover_path = Some(entry.path());
+                                    continue;
+                                }
+                                if let Some(ext) = lower.rsplit('.').next() {
+                                    if lower.contains('.') && ext_set.contains(ext) {
+                                        let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                                        ebook_files.push((entry.path(), sz));
+                                    }
+                                }
+                            }
+                        }
+
+                        if file_count > 0 {
+                            scanned_files_count.fetch_add(file_count, Ordering::Relaxed);
+                        }
+                        if !ebook_files.is_empty() {
+                            discovered_book_dirs.fetch_add(1, Ordering::Relaxed);
+                            local_dirs.push(ScannedDir {
+                                dir,
+                                files: ebook_files,
+                                opf_path,
+                                cover_path,
+                            });
+                        }
+                        if d_cnt % 100 == 0 {
+                            emit_progress(
+                                on_progress,
+                                "Scanning library folders",
+                                format!(
+                                    "Scanned {d_cnt} folders ({} book folders found)…",
+                                    discovered_book_dirs.load(Ordering::Relaxed)
+                                ),
+                                d_cnt,
+                                0,
+                                discovered_book_dirs.load(Ordering::Relaxed),
+                                0,
+                            );
+                        }
+                    }
+
+                    {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.1 -= 1;
+                        if !subdirs.is_empty() && !is_cancelled(cancel) {
+                            st.0.extend(subdirs);
+                            cvar.notify_all();
+                        } else if st.0.is_empty() && st.1 == 0 {
+                            cvar.notify_all();
+                        }
                     }
                 }
-            }
+
+                if !local_dirs.is_empty() {
+                    let mut out = collected_dirs.lock().unwrap_or_else(|e| e.into_inner());
+                    out.extend(local_dirs);
+                }
+            });
         }
+    });
+
+    if is_cancelled(cancel) {
+        return Err("Operation cancelled by user.".to_owned());
     }
 
-    let today = Local::now().format("%Y-%m-%d").to_string();
-    let mut next_id = start_next_id;
+    report.scanned_dirs = scanned_dirs_count.load(Ordering::Relaxed);
+    report.scanned_files = scanned_files_count.load(Ordering::Relaxed);
 
-    for (dir, mut files) in dir_files {
-        files.sort();
-        let rel = dir.strip_prefix(root_dir).unwrap_or(&dir);
+    let mut dir_entries = collected_dirs.into_inner().unwrap_or_else(|e| e.into_inner());
+    dir_entries.sort_by(|a, b| a.dir.cmp(&b.dir));
+
+    // Separate already-indexed directories (for extra formats) from unindexed book directories
+    let mut unindexed_dirs: Vec<(ScannedDir, String, Vec<(PathBuf, u64)>)> = Vec::new();
+    for mut sd in dir_entries {
+        sd.files.sort_by(|a, b| a.0.cmp(&b.0));
+        let rel = sd.dir.strip_prefix(root_dir).unwrap_or(&sd.dir);
         let rel_str = rel.to_string_lossy().replace('\\', "/");
         let rel_norm = normalize_rel_path(rel);
 
-        // Case A: Directory already belongs to an indexed book -> check for unregistered extra formats
         if let Some(&existing_idx) = indexed_dirs.get(&rel_norm) {
             let existing = &existing_books[existing_idx];
-            for file in files {
-                let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
-                if indexed_paths.contains(&file) || indexed_paths.contains(&canon) {
+            for (file, sz) in sd.files {
+                let f_rel_norm = file
+                    .strip_prefix(root_dir)
+                    .map(normalize_rel_path)
+                    .unwrap_or_else(|_| normalize_rel_path(&file));
+                if indexed_rel_files.contains(&f_rel_norm) {
                     continue;
                 }
                 let ext = file
@@ -1892,7 +2864,6 @@ pub fn scan_library_directory_for_orphans(
                 {
                     continue;
                 }
-                let sz = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
                 let fname = file
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -1913,63 +2884,158 @@ pub fn scan_library_directory_for_orphans(
             continue;
         }
 
-        // Case B: Unindexed directory -> skip files already indexed by absolute path
-        let unindexed: Vec<PathBuf> = files
-            .into_iter()
-            .filter(|f| {
-                let canon = std::fs::canonicalize(f).unwrap_or_else(|_| f.clone());
-                !indexed_paths.contains(f) && !indexed_paths.contains(&canon)
+        let unindexed_files: Vec<(PathBuf, u64)> = sd
+            .files
+            .drain(..)
+            .filter(|(f, _)| {
+                let f_rel_norm = f
+                    .strip_prefix(root_dir)
+                    .map(normalize_rel_path)
+                    .unwrap_or_else(|_| normalize_rel_path(f));
+                !indexed_rel_files.contains(&f_rel_norm)
             })
             .collect();
-        if unindexed.is_empty() {
-            continue;
+        if !unindexed_files.is_empty() {
+            unindexed_dirs.push((sd, rel_str, unindexed_files));
         }
+    }
 
-        // Check for Calibre metadata.opf & cover.jpg / cover.png inside this folder
-        let opf_path = dir.join("metadata.opf");
-        let opf_meta = if opf_path.exists() {
-            parse_calibre_metadata_opf(&opf_path)
-        } else {
-            None
-        };
+    // Phase 2: Bounded 6-thread parallel OPF parsing
+    let total_unindexed = unindexed_dirs.len();
+    let opf_done = AtomicUsize::new(0);
+    let opf_read_count = AtomicUsize::new(0);
+    let next_idx = AtomicUsize::new(0);
+    let parsed_results: Mutex<Vec<Option<OpfMetadata>>> =
+        Mutex::new((0..total_unindexed).map(|_| None).collect());
+
+    if total_unindexed > 0 {
+        emit_progress(
+            on_progress,
+            "Reading metadata.opf files",
+            format!("Parsing metadata for {total_unindexed} book folder(s)…"),
+            0,
+            total_unindexed,
+            total_unindexed,
+            0,
+        );
+
+        std::thread::scope(|scope| {
+            for _ in 0..SCAN_WORKER_THREADS.min(total_unindexed.max(1)) {
+                scope.spawn(|| {
+                    let mut local_parsed: Vec<(usize, OpfMetadata)> = Vec::new();
+                    loop {
+                        if is_cancelled(cancel) {
+                            break;
+                        }
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total_unindexed {
+                            break;
+                        }
+                        if let Some(opf_path) = &unindexed_dirs[idx].0.opf_path {
+                            if let Some(meta) = parse_calibre_metadata_opf(opf_path) {
+                                opf_read_count.fetch_add(1, Ordering::Relaxed);
+                                local_parsed.push((idx, meta));
+                            }
+                        }
+                        let done = opf_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        if done % 25 == 0 || done == total_unindexed {
+                            emit_progress(
+                                on_progress,
+                                "Reading metadata.opf files",
+                                format!("Read {done} / {total_unindexed} book folders…"),
+                                done,
+                                total_unindexed,
+                                total_unindexed,
+                                opf_read_count.load(Ordering::Relaxed),
+                            );
+                        }
+                    }
+                    if !local_parsed.is_empty() {
+                        let mut guard = parsed_results.lock().unwrap_or_else(|e| e.into_inner());
+                        for (i, m) in local_parsed {
+                            guard[i] = Some(m);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    if is_cancelled(cancel) {
+        return Err("Operation cancelled by user.".to_owned());
+    }
+
+    let opf_metas = parsed_results.into_inner().unwrap_or_else(|e| e.into_inner());
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let mut next_id = start_next_id.max(1);
+    let mut used_ids: HashSet<i64> = existing_books.iter().map(|b| b.id).collect();
+
+    for ((sd, rel_str, unindexed_files), opf_meta) in unindexed_dirs.into_iter().zip(opf_metas) {
         let has_opf = opf_meta.is_some();
-
-        let cover_path = [dir.join("cover.jpg"), dir.join("cover.png"), dir.join("cover.webp")]
-            .into_iter()
-            .find(|p| p.exists());
+        let cover_path = sd.cover_path;
         let has_cover = cover_path.is_some();
 
-        // If this is a multi-file flat directory directly at library root (no metadata.opf and rel is empty),
-        // treat each standalone file as its own candidate; otherwise group all formats in this book folder as 1 book.
+        // If this is a flat multi-file directory directly at library root with no metadata.opf,
+        // treat each standalone file as its own book; otherwise group all formats in the folder as 1 book.
         let group_per_file = rel_str.is_empty() && !has_opf;
-        let groups: Vec<Vec<PathBuf>> = if group_per_file {
-            unindexed.into_iter().map(|f| vec![f]).collect()
+        let groups: Vec<Vec<(PathBuf, u64)>> = if group_per_file {
+            unindexed_files.into_iter().map(|f| vec![f]).collect()
         } else {
-            vec![unindexed]
+            vec![unindexed_files]
         };
 
-        for group in groups {
-            let primary_file = &group[0];
-            let folder_title = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(strip_calibre_id_suffix)
-                .unwrap_or_default();
-            let folder_author = dir
-                .parent()
-                .filter(|p| *p != root_dir && p.starts_with(root_dir))
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty());
+        let raw_folder_name = sd.dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let folder_id_hint = extract_calibre_id_suffix(raw_folder_name);
+        let folder_title = strip_calibre_id_suffix(raw_folder_name);
+        let folder_author = sd
+            .dir
+            .parent()
+            .filter(|p| *p != root_dir && p.starts_with(root_dir))
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
 
+        for group in groups {
+            let (primary_file, _) = &group[0];
             let file_stem = primary_file
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Untitled")
                 .replace('_', " ");
 
-            let mut title = if let Some(ref m) = opf_meta {
+            let assigned_id = if preserve_calibre_ids {
+                let candidate_id = opf_meta
+                    .as_ref()
+                    .and_then(|m| m.calibre_id)
+                    .or(if !group_per_file { folder_id_hint } else { None });
+                if let Some(cid) = candidate_id {
+                    if cid > 0 && used_ids.insert(cid) {
+                        cid
+                    } else {
+                        while !used_ids.insert(next_id) {
+                            next_id += 1;
+                        }
+                        let id = next_id;
+                        next_id += 1;
+                        id
+                    }
+                } else {
+                    while !used_ids.insert(next_id) {
+                        next_id += 1;
+                    }
+                    let id = next_id;
+                    next_id += 1;
+                    id
+                }
+            } else {
+                let id = next_id;
+                used_ids.insert(id);
+                next_id += 1;
+                id
+            };
+
+            let title = if let Some(ref m) = opf_meta {
                 if !m.title.is_empty() {
                     m.title.clone()
                 } else if !folder_title.is_empty() && !group_per_file {
@@ -1983,7 +3049,7 @@ pub fn scan_library_directory_for_orphans(
                 file_stem.clone()
             };
 
-            let mut authors = if let Some(ref m) = opf_meta {
+            let authors = if let Some(ref m) = opf_meta {
                 if !m.authors.is_empty() {
                     m.authors.clone()
                 } else if let Some(ref fa) = folder_author {
@@ -1997,81 +3063,54 @@ pub fn scan_library_directory_for_orphans(
                 vec!["Unknown Author".to_owned()]
             };
 
-            let mut publisher = opf_meta
+            let publisher = opf_meta
                 .as_ref()
                 .map(|m| m.publisher.clone())
                 .unwrap_or_default();
-            let mut comments = opf_meta
+            let comments = opf_meta
                 .as_ref()
                 .map(|m| m.description.clone())
                 .unwrap_or_default();
-            let mut pubdate = opf_meta
+            let pubdate = opf_meta
                 .as_ref()
                 .filter(|m| !m.pubdate.is_empty())
                 .map(|m| m.pubdate.clone())
                 .unwrap_or_else(|| today.clone());
-            let mut languages = opf_meta
+            let timestamp = opf_meta
+                .as_ref()
+                .filter(|m| !m.timestamp.is_empty())
+                .map(|m| m.timestamp.clone())
+                .unwrap_or_else(|| today.clone());
+            let languages = opf_meta
                 .as_ref()
                 .filter(|m| !m.languages.is_empty())
                 .map(|m| m.languages.clone())
                 .unwrap_or_else(|| vec!["eng".to_owned()]);
-            let mut tags = opf_meta
+            let tags = opf_meta
                 .as_ref()
                 .map(|m| m.tags.clone())
                 .unwrap_or_default();
-            let mut identifiers = opf_meta
+            let identifiers = opf_meta
                 .as_ref()
                 .map(|m| m.identifiers.clone())
                 .unwrap_or_default();
             let series = opf_meta.as_ref().and_then(|m| m.series.clone());
             let series_index = opf_meta.as_ref().map(|m| m.series_index).unwrap_or(1.0);
             let rating = opf_meta.as_ref().map(|m| m.rating).unwrap_or(0);
-
-            // If no metadata.opf was present and primary file is an EPUB, enrich from its embedded OPF
-            if !has_opf
-                && primary_file
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("epub"))
-            {
-                if let Ok(imported) = crate::ebook::import_book_file(primary_file, next_id, None) {
-                    if !imported.title.is_empty() && imported.title != file_stem {
-                        title = imported.title;
-                    }
-                    if !imported.authors.is_empty() && imported.authors[0] != "Unknown Author" {
-                        authors = imported.authors;
-                    }
-                    if publisher.is_empty() {
-                        publisher = imported.publisher;
-                    }
-                    if comments.is_empty() {
-                        comments = imported.comments;
-                    }
-                    if tags.is_empty() {
-                        tags = imported.tags;
-                    }
-                    if identifiers.is_empty() {
-                        identifiers = imported.identifiers;
-                    }
-                    if !imported.languages.is_empty() {
-                        languages = imported.languages;
-                    }
-                    if !imported.pubdate.is_empty() {
-                        pubdate = imported.pubdate;
-                    }
-                }
-            }
+            let book_uuid = opf_meta
+                .as_ref()
+                .and_then(|m| m.uuid.clone())
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
             let mut formats = Vec::new();
             let mut total_size = 0u64;
-            for f in &group {
+            for (f, sz) in &group {
                 let ext = f
                     .extension()
                     .and_then(|e| e.to_str())
                     .unwrap_or("BIN")
                     .to_ascii_uppercase();
-                let sz = std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
-                total_size += sz;
+                total_size += *sz;
                 let fname = f
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -2080,7 +3119,7 @@ pub fn scan_library_directory_for_orphans(
                 if !formats.iter().any(|x: &BookFormat| x.format == ext) {
                     formats.push(BookFormat {
                         format: ext,
-                        size_bytes: sz,
+                        size_bytes: *sz,
                         filename: fname,
                         path: Some(f.clone()),
                     });
@@ -2092,13 +3131,13 @@ pub fn scan_library_directory_for_orphans(
                 .first()
                 .map(|a| make_author_sort(a))
                 .unwrap_or_else(|| "Unknown".to_owned());
-            let hue = ((next_id.unsigned_abs() * 59 + 195) % 360) as u16;
-            let tpl =
-                CoverTemplate::ALL[(next_id.unsigned_abs() as usize) % CoverTemplate::ALL.len()];
+            let hue = ((assigned_id.unsigned_abs() * 59 + 195) % 360) as u16;
+            let tpl = CoverTemplate::ALL
+                [(assigned_id.unsigned_abs() as usize) % CoverTemplate::ALL.len()];
 
             let computed_rel_path = if rel_str.is_empty() {
                 format!(
-                    "{}/{} ({next_id})",
+                    "{}/{} ({assigned_id})",
                     sanitize_filename(&author_sort),
                     sanitize_filename(&title)
                 )
@@ -2107,7 +3146,7 @@ pub fn scan_library_directory_for_orphans(
             };
 
             let book = Book {
-                id: next_id,
+                id: assigned_id,
                 title: title.clone(),
                 title_sort: make_title_sort(&title),
                 authors,
@@ -2118,21 +3157,21 @@ pub fn scan_library_directory_for_orphans(
                 tags,
                 publisher,
                 pubdate,
-                timestamp: today.clone(),
+                timestamp,
                 last_modified: today.clone(),
                 languages,
                 comments,
                 identifiers,
                 formats,
                 custom_values: BTreeMap::new(),
-                has_cover: has_cover || true,
+                has_cover,
                 cover_path: cover_path.clone(),
                 cover_hue: hue,
                 cover_template: tpl,
                 marked: false,
                 on_device: false,
                 pages: est_pages,
-                uuid: uuid::Uuid::new_v4().to_string(),
+                uuid: book_uuid,
                 rel_path: computed_rel_path,
                 read_progress: 0.0,
                 chapters: Vec::new(),
@@ -2154,162 +3193,832 @@ pub fn scan_library_directory_for_orphans(
                 total_size_bytes: total_size,
                 book,
             });
-            next_id += 1;
         }
     }
 
-    report
+    Ok(report)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryRepairMode {
-    /// Backup existing metadata.db, salvage readable rows into a fresh clean SQLite DB,
-    /// or automatically fall back to a full rebuild from metadata.opf & folders if corrupted.
+    /// Backup existing metadata.db, try fast local REINDEX + VACUUM INTO, then resilient
+    /// row-by-row SQLite salvage, falling back to fast parallel OPF rebuild only if needed.
     SafeRepairOrRebuild,
     /// Backup existing metadata.db and rebuild a brand-new SQLite database from all
-    /// metadata.opf files and book folders (Calibre "Restore database" equivalent).
+    /// metadata.opf files and book folders in parallel (Calibre "Restore database" equivalent).
     FullRebuildFromOpf,
 }
 
 pub struct LibraryRepairReport {
     pub root_dir: PathBuf,
     pub backup_path: Option<PathBuf>,
+    pub local_backup_path: Option<PathBuf>,
+    pub diagnostics_before: Option<DatabaseDiagnostics>,
     pub integrity_before: String,
     pub integrity_after: String,
     pub strategy_used: String,
     pub books_recovered: usize,
     pub opf_files_used: usize,
+    pub warnings: Vec<String>,
+    pub elapsed_ms: u64,
     pub snapshot: LibrarySnapshot,
 }
 
-fn check_sqlite_integrity_status(db_path: &Path) -> String {
-    if !db_path.exists() {
-        return "missing (no metadata.db found)".to_owned();
-    }
-    let open_immutable = || -> rusqlite::Result<Connection> {
-        let uri = format!(
-            "file:{}?mode=ro&immutable=1",
-            db_path.to_string_lossy().replace('?', "%3F").replace('#', "%23")
-        );
-        Connection::open_with_flags(
-            uri,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
-                | rusqlite::OpenFlags::SQLITE_OPEN_URI
-                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-    };
-    let conn = Connection::open_with_flags(
-        db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .or_else(|_| open_immutable());
+struct SalvagedAuxData {
+    custom_columns: Vec<(i64, String, String, String, bool, bool, String, bool, bool)>,
+    preferences: Vec<(String, String)>,
+    library_uuids: Vec<String>,
+    annotations: Vec<(i64, String, String, String, f64, String, String, String, String)>,
+}
 
-    let Ok(conn) = conn else {
-        return "corrupted / unreadable SQLite file".to_owned();
-    };
+fn try_tier1a_reindex_vacuum_into(staged_db: &Path, out_db: &Path) -> Result<usize, String> {
+    let work_stage = TempDirGuard::new("ferrishelves_work")?;
+    let work_db = work_stage.path().join("work.db");
+    std::fs::copy(staged_db, &work_db)
+        .map_err(|e| format!("Failed copying staged DB for REINDEX: {e}"))?;
+
+    // Replay WAL locally if present alongside staged_db
+    if let Some(sp) = staged_db.parent() {
+        let wal = sp.join("metadata.db-wal");
+        if std::fs::metadata(&wal).is_ok_and(|m| m.len() > 0) {
+            let _ = std::fs::copy(&wal, work_stage.path().join("work.db-wal"));
+        }
+    }
+
+    let conn = Connection::open(&work_db).map_err(|e| format!("Open work DB failed: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
     register_calibre_sqlite_functions(&conn);
-    match conn.query_row("PRAGMA integrity_check;", [], |r| r.get::<_, String>(0)) {
-        Ok(status) => status,
-        Err(e) => format!("malformed ({e})"),
+    let _ = conn.execute_batch("PRAGMA journal_mode = DELETE;");
+    // Best-effort REINDEX before compacting; ignore errors on custom ICU collations.
+    let _ = conn.execute_batch("REINDEX;");
+
+    conn.execute(
+        "VACUUM INTO ?1",
+        params![out_db.to_string_lossy().as_ref()],
+    )
+    .map_err(|e| format!("VACUUM INTO failed: {e}"))?;
+    drop(conn);
+
+    // Ensure journal_mode=DELETE, user_version>=25, and verify integrity + books > 0
+    let verify = Connection::open(out_db).map_err(|e| format!("Verify output DB failed: {e}"))?;
+    register_calibre_sqlite_functions(&verify);
+    let _ = verify.execute_batch("PRAGMA journal_mode = DELETE;");
+    let uv: i64 = verify
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap_or(0);
+    if uv == 0 {
+        let _ = verify.execute_batch(&format!("PRAGMA user_version = {CALIBRE_USER_VERSION};"));
+    }
+
+    let mut stmt = verify
+        .prepare("PRAGMA integrity_check(50);")
+        .map_err(|e| format!("integrity_check prepare failed: {e}"))?;
+    let results: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|e| format!("integrity_check query failed: {e}"))?
+        .filter_map(|r| r.ok())
+        .collect();
+    if results.len() != 1 || !results[0].eq_ignore_ascii_case("ok") {
+        let first = results.first().cloned().unwrap_or_else(|| "unknown error".to_owned());
+        return Err(format!("Compacted DB failed integrity_check: {first}"));
+    }
+
+    let book_count: i64 = verify
+        .query_row("SELECT COUNT(*) FROM books", [], |r| r.get(0))
+        .map_err(|e| format!("Could not count books after VACUUM INTO: {e}"))?;
+    if book_count <= 0 {
+        return Err("Compacted DB contains 0 books.".to_owned());
+    }
+    Ok(book_count as usize)
+}
+
+fn salvage_books_resilient(conn: &Connection, dir: &Path, warnings: &mut Vec<String>) -> Vec<Book> {
+    let mut authors_by_book: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut tags_by_book: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut series_by_book: HashMap<i64, String> = HashMap::new();
+    let mut pub_by_book: HashMap<i64, String> = HashMap::new();
+    let mut ratings_by_book: HashMap<i64, u8> = HashMap::new();
+    let mut langs_by_book: HashMap<i64, Vec<String>> = HashMap::new();
+    let mut comments_by_book: HashMap<i64, String> = HashMap::new();
+    let mut ids_by_book: HashMap<i64, BTreeMap<String, String>> = HashMap::new();
+    let mut data_by_book: HashMap<i64, Vec<(String, u64, String)>> = HashMap::new();
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT l.book, a.name FROM books_authors_link l JOIN authors a ON l.author = a.id ORDER BY l.id",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for r in rows {
+                match r {
+                    Ok((bid, name)) => authors_by_book.entry(bid).or_default().push(name),
+                    Err(e) => {
+                        warnings.push(format!("Partial authors read stopped: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        warnings.push("Could not read authors table during salvage.".to_owned());
+    }
+
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT l.book, t.name FROM books_tags_link l JOIN tags t ON l.tag = t.id")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for r in rows {
+                match r {
+                    Ok((bid, name)) => tags_by_book.entry(bid).or_default().push(name),
+                    Err(e) => {
+                        warnings.push(format!("Partial tags read stopped: {e}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn
+        .prepare("SELECT l.book, s.name FROM books_series_link l JOIN series s ON l.series = s.id")
+    {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for (bid, name) in rows.flatten() {
+                series_by_book.insert(bid, name);
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT l.book, p.name FROM books_publishers_link l JOIN publishers p ON l.publisher = p.id",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for (bid, name) in rows.flatten() {
+                pub_by_book.insert(bid, name);
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT l.book, r.rating FROM books_ratings_link l JOIN ratings r ON l.rating = r.id",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))) {
+            for (bid, val) in rows.flatten() {
+                ratings_by_book.insert(bid, val.clamp(0, 10) as u8);
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT l.book, lg.lang_code FROM books_languages_link l JOIN languages lg ON l.lang_code = lg.id ORDER BY l.item_order",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for (bid, code) in rows.flatten() {
+                langs_by_book.entry(bid).or_default().push(code);
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare("SELECT book, text FROM comments") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for (bid, text) in rows.flatten() {
+                comments_by_book.insert(bid, strip_html_quick(&text));
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare("SELECT book, type, val FROM identifiers") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            for (bid, k, v) in rows.flatten() {
+                ids_by_book.entry(bid).or_default().insert(k, v);
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare("SELECT book, format, uncompressed_size, name FROM data") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?.max(0) as u64,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            for (bid, fmt, sz, name) in rows.flatten() {
+                data_by_book.entry(bid).or_default().push((fmt, sz, name));
+            }
+        }
+    }
+
+    type RawBookRow = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        f64,
+        String,
+        String,
+        String,
+        bool,
+        String,
+    );
+    let select_sql = "SELECT id, title, COALESCE(sort, title), COALESCE(timestamp, ''), COALESCE(pubdate, ''), \
+                      COALESCE(series_index, 1.0), COALESCE(author_sort, ''), COALESCE(path, ''), \
+                      COALESCE(uuid, ''), COALESCE(has_cover, 0), COALESCE(last_modified, '') FROM books";
+
+    let mut raw_by_id: BTreeMap<i64, RawBookRow> = BTreeMap::new();
+    let mut scan_hit_error = false;
+    if let Ok(mut stmt) = conn.prepare(select_sql) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, f64>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)? != 0,
+                r.get::<_, String>(10)?,
+            ))
+        }) {
+            for r in rows {
+                match r {
+                    Ok(row) => {
+                        raw_by_id.insert(row.0, row);
+                    }
+                    Err(e) => {
+                        warnings.push(format!(
+                            "Full scan of books hit a corrupt page after {} rows ({e}); attempting ID probe…",
+                            raw_by_id.len()
+                        ));
+                        scan_hit_error = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        scan_hit_error = true;
+    }
+
+    if scan_hit_error {
+        let max_hint = raw_by_id
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .max(
+                conn.query_row::<Option<i64>, _, _>("SELECT MAX(id) FROM books", [], |r| r.get(0))
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0),
+            )
+            .max(
+                data_by_book
+                    .keys()
+                    .copied()
+                    .max()
+                    .unwrap_or(0),
+            );
+        if max_hint > 0 && max_hint <= 200_000 {
+            if let Ok(mut by_id) = conn.prepare(&format!("{select_sql} WHERE id = ?1")) {
+                for id in 1..=max_hint {
+                    if raw_by_id.contains_key(&id) {
+                        continue;
+                    }
+                    if let Ok(row) = by_id.query_row(params![id], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, f64>(5)?,
+                            r.get::<_, String>(6)?,
+                            r.get::<_, String>(7)?,
+                            r.get::<_, String>(8)?,
+                            r.get::<_, i64>(9)? != 0,
+                            r.get::<_, String>(10)?,
+                        ))
+                    }) {
+                        raw_by_id.insert(id, row);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut books = Vec::with_capacity(raw_by_id.len());
+    for (
+        id,
+        title,
+        title_sort,
+        timestamp,
+        pubdate,
+        series_index,
+        author_sort,
+        rel_path,
+        book_uuid,
+        has_cover,
+        last_modified,
+    ) in raw_by_id.into_values()
+    {
+        let book_dir = dir.join(&rel_path);
+        let cover_path = if has_cover {
+            Some(book_dir.join("cover.jpg"))
+        } else {
+            None
+        };
+        let formats = data_by_book
+            .remove(&id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(fmt, sz, fname)| {
+                let ext = fmt.to_ascii_lowercase();
+                let full_name = format!("{fname}.{ext}");
+                let p = book_dir.join(&full_name);
+                BookFormat {
+                    format: fmt.to_ascii_uppercase(),
+                    size_bytes: sz,
+                    filename: full_name,
+                    path: Some(p),
+                }
+            })
+            .collect::<Vec<_>>();
+        let est_pages = formats
+            .first()
+            .map(|f| ((f.size_bytes / 1500).clamp(1, 2000)) as u32)
+            .unwrap_or(180);
+        let hue = ((id.unsigned_abs() * 53 + 210) % 360) as u16;
+        let tpl = CoverTemplate::ALL[(id.unsigned_abs() as usize) % CoverTemplate::ALL.len()];
+
+        books.push(Book {
+            id,
+            title,
+            title_sort,
+            authors: authors_by_book
+                .remove(&id)
+                .unwrap_or_else(|| vec!["Unknown".to_owned()]),
+            author_sort,
+            series: series_by_book.remove(&id),
+            series_index,
+            rating: ratings_by_book.get(&id).copied().unwrap_or(0),
+            tags: tags_by_book.remove(&id).unwrap_or_default(),
+            publisher: pub_by_book.remove(&id).unwrap_or_default(),
+            pubdate: pubdate.chars().take(10).collect(),
+            timestamp: timestamp.chars().take(10).collect(),
+            last_modified: last_modified.chars().take(10).collect(),
+            languages: langs_by_book
+                .remove(&id)
+                .unwrap_or_else(|| vec!["eng".to_owned()]),
+            comments: comments_by_book.remove(&id).unwrap_or_default(),
+            identifiers: ids_by_book.remove(&id).unwrap_or_default(),
+            formats,
+            custom_values: BTreeMap::new(),
+            has_cover,
+            cover_path,
+            cover_hue: hue,
+            cover_template: tpl,
+            marked: false,
+            on_device: false,
+            pages: est_pages,
+            uuid: if book_uuid.is_empty() {
+                uuid::Uuid::new_v4().to_string()
+            } else {
+                book_uuid
+            },
+            rel_path,
+            read_progress: 0.0,
+            chapters: Vec::new(),
+        });
+    }
+    books.sort_by(|a, b| b.id.cmp(&a.id));
+    books
+}
+
+fn salvage_aux_data(conn: &Connection) -> SalvagedAuxData {
+    let mut custom_columns = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, label, name, datatype, mark_for_delete, editable, display, is_multiple, normalized FROM custom_columns",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)? != 0,
+                r.get::<_, i64>(5)? != 0,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)? != 0,
+                r.get::<_, i64>(8)? != 0,
+            ))
+        }) {
+            custom_columns.extend(rows.flatten());
+        }
+    }
+
+    let mut preferences = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT key, val FROM preferences") {
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        {
+            preferences.extend(rows.flatten());
+        }
+    }
+
+    let mut library_uuids = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("SELECT uuid FROM library_id") {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            library_uuids.extend(rows.flatten());
+        }
+    }
+
+    let mut annotations = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text FROM annotations",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, f64>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+            ))
+        }) {
+            annotations.extend(rows.flatten());
+        }
+    }
+
+    SalvagedAuxData {
+        custom_columns,
+        preferences,
+        library_uuids,
+        annotations,
     }
 }
 
+fn write_fresh_db_with_books(
+    out_db: &Path,
+    books: &[Book],
+    aux: Option<&SalvagedAuxData>,
+) -> Result<(), String> {
+    init_calibre_schema(out_db)?;
+    let conn = Connection::open(out_db).map_err(|e| format!("Failed opening output DB: {e}"))?;
+    let _ = conn.busy_timeout(std::time::Duration::from_secs(10));
+    register_calibre_sqlite_functions(&conn);
+    let _ = conn.execute_batch("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;");
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+
+    for book in books {
+        persist_book_in_tx(&tx, book)?;
+    }
+
+    if let Some(a) = aux {
+        if !a.library_uuids.is_empty() {
+            let _ = tx.execute("DELETE FROM library_id", []);
+            for u in &a.library_uuids {
+                let _ = tx.execute("INSERT OR IGNORE INTO library_id (uuid) VALUES (?1)", params![u]);
+            }
+        }
+        for (id, label, name, datatype, mark_for_delete, editable, display, is_multiple, normalized) in
+            &a.custom_columns
+        {
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO custom_columns (id, label, name, datatype, mark_for_delete, editable, display, is_multiple, normalized) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    id,
+                    label,
+                    name,
+                    datatype,
+                    if *mark_for_delete { 1 } else { 0 },
+                    if *editable { 1 } else { 0 },
+                    display,
+                    if *is_multiple { 1 } else { 0 },
+                    if *normalized { 1 } else { 0 },
+                ],
+            );
+        }
+        for (k, v) in &a.preferences {
+            let _ = tx.execute(
+                "INSERT OR REPLACE INTO preferences (key, val) VALUES (?1, ?2)",
+                params![k, v],
+            );
+        }
+        for (book, format, user_type, user, ts, annot_id, annot_type, annot_data, searchable_text) in
+            &a.annotations
+        {
+            let _ = tx.execute(
+                "INSERT OR IGNORE INTO annotations (book, format, user_type, user, timestamp, annot_id, annot_type, annot_data, searchable_text) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![book, format, user_type, user, ts, annot_id, annot_type, annot_data, searchable_text],
+            );
+        }
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    let check = conn
+        .query_row::<String, _, _>("PRAGMA integrity_check(50);", [], |r| r.get(0))
+        .map_err(|e| format!("Rebuilt DB integrity_check failed: {e}"))?;
+    if !check.eq_ignore_ascii_case("ok") {
+        return Err(format!(
+            "Rebuilt database failed integrity verification: {check}"
+        ));
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 /// Safely repair or rebuild a Calibre SQLite library (`metadata.db`).
-/// Always creates a timestamped backup (`metadata.db.bak-...`) before modifying anything.
+/// Compatibility wrapper without progress callback or cancel token.
 pub fn repair_calibre_library(
     dir: &Path,
     mode: LibraryRepairMode,
 ) -> Result<LibraryRepairReport, String> {
+    repair_calibre_library_with_progress(dir, mode, None, None)
+}
+
+/// Cloud/rclone-safe multi-tier SQLite repair & recovery pipeline:
+/// 1. Stage `metadata.db` locally once and create both local and in-library backups.
+/// 2. Run deep diagnostics (`diagnose_staged_db`) to identify exact corruption type.
+/// 3. In `SafeRepairOrRebuild` mode:
+///    - Tier 1A: fast local `REINDEX` + `VACUUM INTO` (preserves all Calibre tables & settings).
+///    - Tier 1B: resilient row-by-row SQLite salvage into a clean DB.
+///    - Tier 2: fast 6-thread parallel `metadata.opf` / folder rebuild if SQLite is unrecoverable.
+/// 4. Verify integrity + atomically replace `metadata.db` (size + magic header verified) + reload.
+pub fn repair_calibre_library_with_progress(
+    dir: &Path,
+    mode: LibraryRepairMode,
+    cancel: Option<&Arc<AtomicBool>>,
+    on_progress: Option<&(dyn Fn(RepairProgress) + Send + Sync)>,
+) -> Result<LibraryRepairReport, String> {
+    let started = Instant::now();
     if !dir.exists() || !dir.is_dir() {
         return Err(format!("Library folder does not exist: {}", dir.display()));
     }
 
     let db_path = dir.join("metadata.db");
-    let integrity_before = check_sqlite_integrity_status(&db_path);
+    let mut warnings = Vec::new();
+    let mut opf_files_used = 0usize;
 
-    // 1. Always make a timestamped backup of existing metadata.db before touching anything
-    let backup_path = if db_path.exists() {
-        let stamp = Local::now().format("%Y%m%d-%H%M%S");
-        let bak = dir.join(format!("metadata.db.bak-{stamp}"));
-        std::fs::copy(&db_path, &bak)
-            .map_err(|e| format!("Could not create safety backup before repair: {e}"))?;
-        Some(bak)
+    // Phase 1: Stage existing metadata.db locally & save backups (both local SSD & library folder)
+    emit_progress(
+        on_progress,
+        "Staging & backing up metadata.db",
+        format!("Copying metadata.db locally from {}…", dir.display()),
+        0,
+        0,
+        0,
+        0,
+    );
+
+    let staged_pair = if db_path.exists() {
+        Some(stage_db_to_local(dir)?)
     } else {
         None
     };
 
-    // 2. Collect books either by salvaging readable SQLite rows or rebuilding from metadata.opf + folders
-    let mut opf_files_used = 0usize;
-    let (strategy_used, books_to_write): (String, Vec<Book>) = match mode {
-        LibraryRepairMode::SafeRepairOrRebuild => {
-            let salvaged = open_calibre_library(dir).ok().filter(|s| !s.books.is_empty());
-            if let Some(snap) = salvaged {
-                (
-                    "Salvaged SQLite rows into a fresh, compacted metadata.db".to_owned(),
-                    snap.books,
-                )
-            } else {
-                let scan = scan_library_directory_for_orphans(dir, &[], 1);
-                opf_files_used = scan.orphan_books.iter().filter(|c| c.has_opf).count();
-                let recovered: Vec<Book> = scan.orphan_books.into_iter().map(|c| c.book).collect();
-                (
-                    "Full rebuild from metadata.opf files & book folders".to_owned(),
-                    recovered,
-                )
+    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let mut local_backup_path = None;
+    let mut backup_path = None;
+
+    if let Some((_, ref staged_db, _)) = staged_pair {
+        if let Some(local_bak_dir) = local_backup_dir_for(dir) {
+            let lbak = local_bak_dir.join(format!("metadata.db.bak-{stamp}"));
+            match std::fs::copy(staged_db, &lbak) {
+                Ok(_) => local_backup_path = Some(lbak),
+                Err(e) => warnings.push(format!("Could not write local SSD backup: {e}")),
             }
         }
-        LibraryRepairMode::FullRebuildFromOpf => {
-            let scan = scan_library_directory_for_orphans(dir, &[], 1);
-            opf_files_used = scan.orphan_books.iter().filter(|c| c.has_opf).count();
-            let recovered: Vec<Book> = scan.orphan_books.into_iter().map(|c| c.book).collect();
-            (
-                "Full rebuild from metadata.opf files & book folders".to_owned(),
-                recovered,
-            )
+        let remote_bak = dir.join(format!("metadata.db.bak-{stamp}"));
+        match stream_copy_and_sync(staged_db, &remote_bak) {
+            Ok(_) => backup_path = Some(remote_bak),
+            Err(e) => {
+                warnings.push(format!(
+                    "Could not write backup inside library folder ({e}); using local backup."
+                ));
+                backup_path = local_backup_path.clone();
+            }
+        }
+    }
+
+    if is_cancelled(cancel) {
+        return Err("Operation cancelled by user.".to_owned());
+    }
+
+    // Phase 2: Deep diagnostics on the locally staged DB
+    emit_progress(
+        on_progress,
+        "Diagnosing SQLite database",
+        "Running PRAGMA integrity_check(50) & checking table readability…",
+        0,
+        0,
+        0,
+        0,
+    );
+
+    let diagnostics_before = if let Some((_, ref staged_db, ref sidecars)) = staged_pair {
+        diagnose_staged_db(staged_db, &db_path, sidecars.clone())
+    } else {
+        DatabaseDiagnostics {
+            db_path: db_path.clone(),
+            db_exists: false,
+            file_size_bytes: 0,
+            has_valid_header: false,
+            sidecars_present: Vec::new(),
+            journal_mode: String::new(),
+            user_version: 0,
+            integrity_ok: false,
+            integrity_errors: vec!["metadata.db not found".to_owned()],
+            corruption_kind: CorruptionKind::Missing,
+            table_counts: Vec::new(),
+            human_summary: "No metadata.db found in library folder.".to_owned(),
+            recommended_action: "Rebuild from metadata.opf files & folders.".to_owned(),
+        }
+    };
+    let integrity_before = diagnostics_before.concise_status();
+    let has_valid_header = diagnostics_before.has_valid_header;
+
+    if is_cancelled(cancel) {
+        return Err("Operation cancelled by user.".to_owned());
+    }
+
+    // Phase 3: Multi-tier recovery into a clean local staging DB
+    let out_stage = TempDirGuard::new("ferrishelves_repair_out")?;
+    let out_db = out_stage.path().join("metadata.db");
+    let mut strategy_used = String::new();
+    let mut built = false;
+
+    if mode == LibraryRepairMode::SafeRepairOrRebuild && has_valid_header {
+        if let Some((_, ref staged_db, _)) = staged_pair {
+            // Tier 1A: Fast local REINDEX + VACUUM INTO
+            emit_progress(
+                on_progress,
+                "Repairing SQLite indexes",
+                "Trying fast local REINDEX + VACUUM INTO (preserves all Calibre tables & settings)…",
+                0,
+                0,
+                0,
+                0,
+            );
+            match try_tier1a_reindex_vacuum_into(staged_db, &out_db) {
+                Ok(cnt) => {
+                    strategy_used = "Fast local SQLite REINDEX + VACUUM INTO (all Calibre tables, custom columns & settings preserved)".to_owned();
+                    built = true;
+                    emit_progress(
+                        on_progress,
+                        "Repairing SQLite indexes",
+                        format!("Compacted & verified {cnt} books cleanly."),
+                        cnt,
+                        cnt,
+                        cnt,
+                        0,
+                    );
+                }
+                Err(e) => {
+                    warnings.push(format!("Fast REINDEX/VACUUM INTO skipped ({e}); trying row-by-row salvage."));
+                }
+            }
+
+            if !built && !is_cancelled(cancel) {
+                // Tier 1B: Resilient row-by-row SQLite salvage
+                emit_progress(
+                    on_progress,
+                    "Salvaging SQLite rows",
+                    "Reading surviving rows table-by-table into a fresh database…",
+                    0,
+                    0,
+                    0,
+                    0,
+                );
+                let salvaged_conn = open_staged_sqlite_readonly(staged_db)
+                    .or_else(|_| open_immutable_sqlite(staged_db).map_err(|e| e.to_string()));
+                if let Ok(conn) = salvaged_conn {
+                    let books = salvage_books_resilient(&conn, dir, &mut warnings);
+                    let aux = salvage_aux_data(&conn);
+                    drop(conn);
+                    if !books.is_empty() {
+                        if let Err(e) = write_fresh_db_with_books(&out_db, &books, Some(&aux)) {
+                            warnings.push(format!("Row-by-row salvage write failed ({e}); falling back to OPF rebuild."));
+                        } else {
+                            strategy_used = format!(
+                                "Resilient row-by-row SQLite salvage into fresh metadata.db ({} books)",
+                                books.len()
+                            );
+                            built = true;
+                        }
+                    } else {
+                        warnings.push("No book rows could be salvaged from SQLite; falling back to parallel OPF rebuild.".to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    if is_cancelled(cancel) {
+        return Err("Operation cancelled by user.".to_owned());
+    }
+
+    if !built {
+        // Tier 2: Fast parallel OPF & folder rebuild
+        let scan = scan_library_directory_for_orphans_with_progress(
+            dir,
+            &[],
+            1,
+            true,
+            cancel,
+            on_progress,
+        )?;
+        opf_files_used = scan.orphan_books.iter().filter(|c| c.has_opf).count();
+        let recovered: Vec<Book> = scan.orphan_books.into_iter().map(|c| c.book).collect();
+        let n_rec = recovered.len();
+
+        emit_progress(
+            on_progress,
+            "Building clean SQLite database",
+            format!("Writing {n_rec} recovered book(s) into fresh metadata.db…"),
+            0,
+            n_rec,
+            n_rec,
+            opf_files_used,
+        );
+
+        write_fresh_db_with_books(&out_db, &recovered, None)?;
+        strategy_used = "Fast parallel rebuild from metadata.opf files & book folders".to_owned();
+    }
+
+    if is_cancelled(cancel) {
+        return Err("Operation cancelled by user.".to_owned());
+    }
+
+    // Verify clean output DB integrity one final time before touching the destination
+    let integrity_after = {
+        let verify = open_immutable_sqlite(&out_db)
+            .map_err(|e| format!("Failed opening rebuilt DB for final verification: {e}"))?;
+        let mut stmt = verify
+            .prepare("PRAGMA integrity_check(50);")
+            .map_err(|e| format!("Final integrity_check prepare failed: {e}"))?;
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Final integrity_check query failed: {e}"))?
+            .filter_map(|r| r.ok())
+            .collect();
+        if rows.len() == 1 && rows[0].eq_ignore_ascii_case("ok") {
+            "ok".to_owned()
+        } else {
+            return Err(format!(
+                "Rebuilt database failed integrity verification: {}",
+                rows.join("; ")
+            ));
         }
     };
 
-    // 3. Build a brand-new, clean SQLite database inside a temporary staging directory
-    let staging_dir = std::env::temp_dir().join(format!(
-        "ferrishelves_repair_{}",
-        uuid::Uuid::new_v4()
-    ));
-    create_calibre_library(&staging_dir)?;
-    if !books_to_write.is_empty() {
-        persist_books_batch_to_sqlite(&staging_dir, &books_to_write)?;
+    // Phase 4: Verified atomic replacement (serialized under DB_WRITE_LOCK)
+    emit_progress(
+        on_progress,
+        "Replacing metadata.db atomically",
+        "Streaming verified clean DB, removing stale sidecars, and verifying size + header…",
+        1,
+        1,
+        0,
+        opf_files_used,
+    );
+
+    {
+        let _guard = DB_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        atomic_replace_db(&out_db, dir)?;
     }
 
-    let staged_db = staging_dir.join("metadata.db");
-    let integrity_after = check_sqlite_integrity_status(&staged_db);
-    if !integrity_after.eq_ignore_ascii_case("ok") {
-        let _ = std::fs::remove_dir_all(&staging_dir);
-        return Err(format!(
-            "Rebuilt database failed integrity verification: {integrity_after}"
-        ));
-    }
-
-    // 4. Clean stale WAL/SHM/journal sidecars and replace metadata.db safely
-    for sidecar in ["metadata.db-wal", "metadata.db-shm", "metadata.db-journal"] {
-        let p = dir.join(sidecar);
-        if p.exists() {
-            let _ = std::fs::remove_file(&p);
-        }
-    }
-    std::fs::copy(&staged_db, &db_path)
-        .map_err(|e| format!("Failed to write repaired metadata.db into library folder: {e}"))?;
-    let _ = std::fs::remove_dir_all(&staging_dir);
-
+    // Build snapshot directly from the freshly replaced library to confirm end-to-end readability
     let snapshot = open_calibre_library(dir)?;
     let books_recovered = snapshot.books.len();
+    let elapsed_ms = started.elapsed().as_millis() as u64;
 
     Ok(LibraryRepairReport {
         root_dir: dir.to_path_buf(),
         backup_path,
+        local_backup_path,
+        diagnostics_before: Some(diagnostics_before),
         integrity_before,
         integrity_after,
         strategy_used,
         books_recovered,
         opf_files_used,
+        warnings,
+        elapsed_ms,
         snapshot,
     })
 }

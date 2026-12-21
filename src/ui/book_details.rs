@@ -1,4 +1,4 @@
-use crate::icons::{paint_icon, studio_tool_button, Icon};
+use crate::icons::{paint_animated_icon, studio_tool_button, Icon};
 use crate::model::{Annotation, Book, CustomColumn};
 use crate::theme::{ArtCraftPalette, RADIUS};
 use crate::ui::covers::{paint_book_cover, CoverTextureCache};
@@ -97,11 +97,9 @@ pub fn show_book_details(
                 resp.context_menu(|ui| {
                     if ui.button("Cycle Cover Art Style").clicked() {
                         actions.cycle_cover_style = Some(book.id);
-                        ui.close_menu();
                     }
                     if ui.button("Import Cover Image…").clicked() {
                         actions.import_cover = Some(book.id);
-                        ui.close_menu();
                     }
                 });
             });
@@ -151,8 +149,9 @@ pub fn show_book_details(
                     if resp.hovered() {
                         ui.painter().rect_filled(r.expand(1.0), 3.0, palette.bg_hover);
                     }
-                    paint_icon(
-                        ui.painter(),
+                    paint_animated_icon(
+                        ui,
+                        resp.id.with(("star_ic", s)),
                         r,
                         if filled { Icon::StarFilled } else { Icon::Star },
                         if filled {
@@ -160,6 +159,7 @@ pub fn show_book_details(
                         } else {
                             palette.text_muted
                         },
+                        resp.hovered(),
                     );
                     if resp.clicked() {
                         let next = if s == stars { 0 } else { s };
